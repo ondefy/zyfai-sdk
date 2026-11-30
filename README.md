@@ -438,6 +438,10 @@ console.log(hashUserOperationV07(userOp, 8453)); // must equal the wallet's mess
 console.dir(decodeUserOperationCalls(userOp), { depth: null });
 ```
 
+From a checkout of this repository, `npm run build` then
+`npx tsx examples/verify-user-operation.ts userop.json 0x<wallet message>`
+prints the hash, `MATCH` or `MISMATCH`, and a readable list of the calls.
+
 The JSON uses the unpacked v0.7 fields (`sender`, `nonce`, `factory`,
 `factoryData`, `callData`, gas limits and fees, `paymaster`,
 `paymasterVerificationGasLimit`, `paymasterPostOpGasLimit`, `paymasterData`).
