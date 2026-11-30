@@ -422,6 +422,36 @@ safe. The application must supply the exact payload; the helper cannot recover
 it from a hash, verify on-chain state, or verify that the export is the one
 passed to the wallet. Regenerate the package whenever inputs or nonces change.
 
+#### Verify an owner-signed user operation
+
+Partner smart accounts sign their deployment, module installs and session
+enable as one ERC-4337 v0.7 user operation. The wallet shows only the 32-byte
+user operation hash (`message - 0x…`). Ask the app for the exact user operation
+JSON before signing, then recompute the hash and decode the calls offline:
+
+```ts
+import { readFileSync } from "node:fs";
+import { parseUserOperationJson, hashUserOperationV07, decodeUserOperationCalls } from "@zyfai/sdk";
+
+const userOp = parseUserOperationJson(readFileSync("userop.json", "utf8"));
+console.log(hashUserOperationV07(userOp, 8453)); // must equal the wallet's message
+console.dir(decodeUserOperationCalls(userOp), { depth: null });
+```
+
+The JSON uses the unpacked v0.7 fields (`sender`, `nonce`, `factory`,
+`factoryData`, `callData`, gas limits and fees, `paymaster`,
+`paymasterVerificationGasLimit`, `paymasterPostOpGasLimit`, `paymasterData`).
+Integers are decimal or hex strings. The hash covers every field except the
+signature, so it must be the final operation, after gas and paymaster data
+are filled. A single changed byte gives a different hash.
+
+`decodeUserOperationCalls` unwraps the Safe7579 first-deploy `setupSafe`,
+ERC-7579 `execute`, `setRegistry`, `installModule` and Smart Sessions
+`enableSessions`. For a session, check the session signers in
+`sessionValidatorInitData` and that every action targets only the modules you
+expect. Any other call is returned with its target and selector only: decode
+it yourself. A matching hash proves what you sign, not that it is safe.
+
 Session keys enable delegated transaction execution without exposing the main private key.
 
 #### Simple Usage (Legacy — deprecated)
