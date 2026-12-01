@@ -27,6 +27,9 @@
 /** Main SDK class — execution and analytics methods. */
 export { ZyfaiSDK } from "./core/ZyfaiSDK";
 
+export { buildV1ChainSessions, serializeV1ChainSessions, parseV1ChainSessions, hashV1SessionEnable, type V1ChainSessions, type V1SessionEnableInput } from "./utils/session-verification";
+export { ENTRY_POINT_V07_ADDRESS, parseUserOperationJson, hashUserOperationV07, decodeUserOperationCalls, type VerifiableUserOperation, type DecodedUserOperationCall } from "./utils/userop-verification";
+
 /** EIP-1193 provider adapter for Bankr Agent API signing. */
 export {
   createBankrProvider,
