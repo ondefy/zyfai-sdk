@@ -1,5 +1,17 @@
 import { describe, expect, it } from "vitest";
-import { MIN_PORTFOLIO_BALANCE, MIN_PORTFOLIO_USD } from "./constants";
+import {
+  MIN_PORTFOLIO_BALANCE,
+  MIN_PORTFOLIO_USD,
+  OWNER_SIGNED_PAYMASTER_CONTEXT,
+  PIMLICO_SPONSORSHIP_VALID_FOR_SECONDS,
+} from "./constants";
+
+describe("owner-signed Pimlico context", () => {
+  it("extends sponsorship to 60 minutes for multisig setup", () => {
+    expect(PIMLICO_SPONSORSHIP_VALID_FOR_SECONDS).toBe(60 * 60);
+    expect(OWNER_SIGNED_PAYMASTER_CONTEXT).toEqual({ validForSeconds: 3600 });
+  });
+});
 
 describe("minimum portfolio thresholds", () => {
   it("keeps Mainnet USDC at 10,000 units", () => {

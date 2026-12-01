@@ -442,6 +442,25 @@ From a checkout of this repository, `npm run build` then
 `npx tsx examples/verify-user-operation.ts userop.json 0x<wallet message>`
 prints the hash, `MATCH` or `MISMATCH`, and a readable list of the calls.
 
+When you prepare the operation with Pimlico sponsorship (permissionless +
+`createPimlicoClient`), set a longer validity before distributing the hash to
+multisig signers. Pimlico's default is 10 minutes; Zyfai recommends 60 minutes:
+
+```ts
+import {
+  OWNER_SIGNED_PAYMASTER_CONTEXT,
+  PIMLICO_SPONSORSHIP_VALID_FOR_SECONDS,
+} from "@zyfai/sdk";
+
+// On createSmartAccountClient (client-level) or prepareUserOperation (per-call):
+const paymasterContext = OWNER_SIGNED_PAYMASTER_CONTEXT;
+// { validForSeconds: PIMLICO_SPONSORSHIP_VALID_FOR_SECONDS } // 3600
+```
+
+See [Pimlico: extending sponsorship duration](https://docs.pimlico.io/guides/how-to/paymasters/extending-sponsorship-duration).
+Do not refresh paymaster data after multisig signing starts; that changes the
+user operation hash.
+
 The JSON uses the unpacked v0.7 fields (`sender`, `nonce`, `factory`,
 `factoryData`, `callData`, gas limits and fees, `paymaster`,
 `paymasterVerificationGasLimit`, `paymasterPostOpGasLimit`, `paymasterData`).
