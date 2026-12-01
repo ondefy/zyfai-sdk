@@ -1,5 +1,17 @@
 # @zyfai/sdk
 
+## 1.5.0
+
+### Minor Changes
+
+- Hash verification
+
+- [#101](https://github.com/ondefy/zyfai-sdk/pull/101) [`6037d74`](https://github.com/ondefy/zyfai-sdk/commit/6037d74fa6449090398aa151b50c5e803073a426) Thanks [@joepegler](https://github.com/joepegler)! - Add an offline helper to recompute Smart Sessions v1 enable hashes.
+
+- hash verification helpers
+
+- [#101](https://github.com/ondefy/zyfai-sdk/pull/101) [`f5c263c`](https://github.com/ondefy/zyfai-sdk/commit/f5c263ce462f857ac23722559030952091db7c06) Thanks [@joepegler](https://github.com/joepegler)! - Add offline helpers to recompute an ERC-4337 v0.7 user operation hash and decode its account, module and session calls, so owners can check what they sign.
+
 ## 1.4.0
 
 ### Minor Changes
