@@ -1482,12 +1482,12 @@ export class ZyfaiSDK {
       const walletClient = this.getWalletClient(chainId);
       const chainConfig = getChainConfig(chainId, this.rpcUrls);
 
-      // Check if Safe is already deployed before attempting deployment
-      const safeAddress = await getDeterministicSafeAddress({
-        safeOwnerAddress: userAddress as Address,
-        chain: chainConfig.chain,
-        publicClient: chainConfig.publicClient,
-      });
+      // Nested children are assigned by safe-deploy, not the local CREATE2
+      // address. Prefer the registered wallet so a second deploySafe is a no-op.
+      const safeAddress = await this.getSafeAddressFor(userAddress, chainId);
+      if (!safeAddress) {
+        throw new Error("Smart wallet address is not available");
+      }
 
       const alreadyDeployed = await isSafeDeployed(
         safeAddress,
