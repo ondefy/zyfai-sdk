@@ -282,10 +282,19 @@ export const deploySafeAccount = async (
     )) as {
       success: boolean;
       userOpHashToSign?: Hex;
+      safeAddress?: Address;
       status: string;
     };
 
     console.log("prepareResponse", prepareResponse);
+
+    if (prepareResponse.success && !prepareResponse.userOpHashToSign) {
+      return {
+        safeAddress: prepareResponse.safeAddress || "0x",
+        txHash: "0x0",
+        isDeployed: true,
+      };
+    }
 
     if (!prepareResponse.userOpHashToSign) {
       throw new Error(

@@ -1508,8 +1508,22 @@ export class ZyfaiSDK {
       //   }
       // }
 
-      // If already deployed, patch protocols and optionally (re)create a session key.
+      // If already deployed, sign any remaining emissary and v1 enable userOp,
+      // then patch protocols and the session key.
       if (alreadyDeployed) {
+        let enableTxHash = "0x0";
+        if (!this.isPredeployed) {
+          const enabled = await deploySafeAccount({
+            owner: walletClient,
+            safeOwnerAddress: userAddress as Address,
+            chain: chainConfig.chain,
+            publicClient: chainConfig.publicClient,
+            chainId,
+            httpClient: this.httpClient,
+            strategy: strategy ? toInternalStrategy(strategy) : "safe_strategy",
+          });
+          enableTxHash = enabled.txHash || "0x0";
+        }
         await this.updateUserProtocols(strategy);
 
         let sessionKeyCreated = false;
@@ -1527,7 +1541,7 @@ export class ZyfaiSDK {
         return {
           success: true,
           safeAddress,
-          txHash: "0x0",
+          txHash: enableTxHash,
           status: "deployed",
           sessionKeyCreated,
         };
@@ -1563,6 +1577,21 @@ export class ZyfaiSDK {
       }
 
       await this.updateUserProtocols(strategy);
+
+      // The install userOp runs before smartWallet is stored, so the enable calls
+      // cannot be built yet. A second owner-signed userOp enables the emissary
+      // session and the v1 permission.
+      if (!this.isPredeployed) {
+        await deploySafeAccount({
+          owner: walletClient,
+          safeOwnerAddress: userAddress as Address,
+          chain: chainConfig.chain,
+          publicClient: chainConfig.publicClient,
+          chainId,
+          httpClient: this.httpClient,
+          strategy: internalStrategy,
+        });
+      }
 
       // Optionally create session key after deployment
       let sessionKeyCreated = false;
