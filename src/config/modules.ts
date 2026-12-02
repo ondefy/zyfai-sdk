@@ -44,6 +44,16 @@ export const INTENT_SMART_SESSIONS =
 export const OWNABLE_VALIDATOR =
   "0x000000000013fdB5234E4E3162a810F54d9f7E98" as Address;
 
+/**
+ * OwnableValidator deployments that can own a child Safe. The execution API installs the
+ * `@biconomy/abstractjs` one on wallets it deploys itself, so a nested Safe owner is registered
+ * there rather than in `OWNABLE_VALIDATOR`.
+ */
+export const OWNABLE_VALIDATOR_DEPLOYMENTS = [
+  "0x2483DA3A338895199E5e538530213157e931Bf06",
+  OWNABLE_VALIDATOR,
+] as const satisfies readonly Address[];
+
 /** Safe 7579 adapter — matches the pool; already used by the SDK for deploys. */
 export const SAFE_7579_ADDRESS =
   "0x7579EE8307284F293B1927136486880611F20002" as Address;

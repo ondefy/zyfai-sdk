@@ -1,5 +1,25 @@
 # @zyfai/sdk
 
+## 1.8.0
+
+### Minor Changes
+
+- Add createSafeOwnerProvider so a threshold-1 Safe can connect from one owner key.
+
+## 1.7.0
+
+### Minor Changes
+
+- [#104](https://github.com/ondefy/zyfai-sdk/pull/104) [`cd0b7c4`](https://github.com/ondefy/zyfai-sdk/commit/cd0b7c49ed56cd532e9828c906a5cd4e55f4da06) Thanks [@joepegler](https://github.com/joepegler)! - Add nested Safe owner onboarding: EIP-712 session signatures, child Safe deploy via `safe-deploy`, Safe Transaction Service deposit polling, and chain guard when the parent Safe has no code on the target chain.
+
+## 1.6.0
+
+### Minor Changes
+
+- [#101](https://github.com/ondefy/zyfai-sdk/pull/101) [`ff540ab`](https://github.com/ondefy/zyfai-sdk/commit/ff540ab6661df1dd9bec6293aba7d03e4571e321) Thanks [@joepegler](https://github.com/joepegler)! - Add an offline helper to recompute Smart Sessions v1 enable hashes.
+
+- [#101](https://github.com/ondefy/zyfai-sdk/pull/101) [`ff540ab`](https://github.com/ondefy/zyfai-sdk/commit/ff540ab6661df1dd9bec6293aba7d03e4571e321) Thanks [@joepegler](https://github.com/joepegler)! - Add offline helpers to recompute an ERC-4337 v0.7 user operation hash and decode its account, module and session calls, so owners can check what they sign.
+
 ## 1.4.0
 
 ### Minor Changes
