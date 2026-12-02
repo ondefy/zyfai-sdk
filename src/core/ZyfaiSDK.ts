@@ -1272,21 +1272,16 @@ export class ZyfaiSDK {
       childAddress,
       chainConfig.publicClient,
     );
-    if (!childDeployed) {
-      await this.deploySafe(userAddress, chainId, strategy, true);
-      return;
-    }
-
-    if (!this.hasActiveSessionKey) {
-      try {
-        await this.createSessionKey(userAddress, chainId);
-      } catch (sessionError) {
-        console.warn(
-          "Failed to create session key for nested owner:",
-          (sessionError as Error).message,
-        );
-      }
-    }
+    // The install userOp can land while the follow-up v1 enable is still
+    // unsigned. deploySafe signs that userOp when the child is already on
+    // chain, and does not prompt when the API returns no userOpHashToSign.
+    // Login can report an active session before that permission is enabled.
+    await this.deploySafe(
+      userAddress,
+      chainId,
+      strategy,
+      !childDeployed || !this.hasActiveSessionKey,
+    );
   }
 
   private async hydrateSessionWallet(): Promise<void> {
