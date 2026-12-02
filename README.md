@@ -285,6 +285,16 @@ const provider = await connector.getProvider();
 await sdk.connectAccount(provider); // Uses provider's current chain
 ```
 
+**Nested Safe owners (multisig treasury):** connect the parent Safe through WalletConnect or the Safe
+provider, then pass the **parent Safe address** (not an owner EOA) as `userAddress` on
+`sendDeposit`. Use a `chainId` where that Safe is deployed (for example Ethereum `1` when the
+treasury only exists on mainnet). The SDK deploys a child Zyfai Safe owned by the parent,
+enables the agent session with EIP-712 `MultiChainSession` signing, and proposes an ERC-20
+`transfer` from the parent. Co-signers must execute the Safe transaction; the SDK polls Safe
+Transaction Service and registers the on-chain hash when execution completes. Threshold
+signing is handled by the connected Safe provider, not by a single owner private key in the
+SDK.
+
 ##### `disconnectAccount(): Promise<void>`
 
 Disconnect account and clear all authentication state.

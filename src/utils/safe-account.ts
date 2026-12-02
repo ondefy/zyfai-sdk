@@ -34,6 +34,11 @@ import { ENDPOINTS } from "../config/endpoints";
 import { OWNABLE_VALIDATOR_ABI } from "../config/abis";
 import { OWNABLE_VALIDATOR } from "../config/modules";
 import type { InternalStrategy } from "./strategy";
+import {
+  buildMultiChainSessionTypedData,
+  signMultiChainSessionTypedData,
+  wrapNestedSafeOwnerSignature,
+} from "./safe-signature";
 
 export interface SafeAccountReadConfig {
   safeOwnerAddress: Address;
@@ -328,10 +333,24 @@ export const signSessionKey = async (
   allPublicClients?: PublicClient[],
   signingParams?: SigningParams
 ): Promise<{ signature: Hex; sessionNonces: bigint[] }> => {
-  const { owner, publicClient } = config;
+  const { owner, publicClient, safeOwnerAddress } = config;
 
   if (!owner || !owner.account) {
     throw new Error("Wallet not connected. Please connect your wallet first.");
+  }
+
+  const ownerAccountType = await getAccountType(
+    safeOwnerAddress,
+    publicClient,
+  );
+
+  if (ownerAccountType === "Safe") {
+    return signNestedOwnerSessionKey(
+      config,
+      sessions,
+      allPublicClients,
+      signingParams,
+    );
   }
 
   // Get the Safe account
@@ -383,6 +402,60 @@ export const signSessionKey = async (
       raw: sessionDetails.permissionEnableHash,
     },
   });
+
+  return {
+    signature,
+    sessionNonces,
+  };
+};
+
+async function signNestedOwnerSessionKey(
+  config: SafeAccountWriteConfig,
+  sessions: Session[],
+  allPublicClients?: PublicClient[],
+  signingParams?: SigningParams,
+): Promise<{ signature: Hex; sessionNonces: bigint[] }> {
+  const { owner, publicClient, safeOwnerAddress } = config;
+
+  const safeAccount = await getSafeAccount(config);
+  const account = getAccount({
+    address: safeAccount.address,
+    type: "safe",
+  });
+
+  const clients = allPublicClients || [publicClient];
+  const sessionNonces = await Promise.all(
+    sessions.map((session) => {
+      const sessionChainId = Number(session.chainId);
+      const client =
+        clients.find((c) => c.chain?.id === sessionChainId) || publicClient;
+
+      return getSessionNonce({
+        client,
+        account,
+        permissionId: getPermissionId({
+          session,
+        }),
+      });
+    }),
+  );
+
+  const permitGenericPolicy = signingParams?.permitGenericPolicy ?? true;
+
+  const typedData = buildMultiChainSessionTypedData({
+    childSafeAddress: safeAccount.address,
+    sessions,
+    sessionNonces,
+    permitGenericPolicy,
+  });
+
+  const rawSignature = await signMultiChainSessionTypedData(owner, typedData);
+  const sessionValidator = sessions[0]?.sessionValidator as Address | undefined;
+  const signature = wrapNestedSafeOwnerSignature(
+    safeOwnerAddress,
+    rawSignature,
+    sessionValidator,
+  );
 
   return {
     signature,
