@@ -1,5 +1,11 @@
 # @zyfai/sdk
 
+## 1.8.2
+
+### Patch Changes
+
+- [#109](https://github.com/ondefy/zyfai-sdk/pull/109) [`af94fbe`](https://github.com/ondefy/zyfai-sdk/commit/af94fbecc9e814e19244d39a92adb2f349123eeb) Thanks [@joepegler](https://github.com/joepegler)! - A later deposit from a Safe whose child is already deployed signs any remaining v1 enable userOp. Login can report an active session before that permission is on, and skipping the enable leaves withdrawal reverting with AA23.
+
 ## 1.8.1
 
 ### Patch Changes
