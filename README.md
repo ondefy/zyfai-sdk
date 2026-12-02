@@ -1656,6 +1656,7 @@ Vitest loads `.env.test` automatically (`vitest.config.ts`).
 | `LOCAL_SDK_API_KEYS_ADMIN_API_KEY` | Admin key for `POST /admin/sdk-api-keys` when `ZYFAI_ENV=local` |
 | `STAGING_SDK_API_KEYS_ADMIN_API_KEY` | Same when `ZYFAI_ENV=staging` |
 | `PRODUCTION_SDK_API_KEYS_ADMIN_API_KEY` | Same when `ZYFAI_ENV=production` |
+| `NESTED_SAFE_ADDRESS` | Optional parent Safe for `nested-safe-deposit`. Threshold 1 on Base, `PRIVATE_KEY` is an owner, at least 0.1 USDC on the Safe. Omit to skip that suite. |
 
 `ZYFAI_ENV` selects the API stack and which `*_ZYFAI_API_KEY` is passed to `integrationSdkConfig()`.
 
@@ -1686,6 +1687,7 @@ Each suite uses `describeIntegrationSuite()` from `utils.ts` with `spendProfile`
 | Read-only (e.g. `get-protocols`) | local, staging, production | `{ spendProfile: "readonly" }` |
 | Fresh funded user (`setupFreshFundedUser`) | local, staging | `{ spendProfile: "spends_funds", credentialGate: "fresh_user" }` — **0.1 USDC** per run |
 | Persistent wallet (`PRIVATE_KEY` EOA) | local, staging | `{ spendProfile: "spends_funds" }` (default `credentialGate: "persistent_wallet"`) |
+| Nested Safe deposit (`NESTED_SAFE_ADDRESS`) | local, staging | `{ spendProfile: "spends_funds", additionalSkipReason: skipNestedSafeAddressReason }` — **0.1 USDC** from the parent Safe, then withdrawn back to that Safe. `sendDeposit` polls Safe Transaction Service for up to 20 minutes. |
 
 Release prep on **staging**: run one file via workspace skill **[backend-smoke](../.cursor/skills/backend-smoke/SKILL.md)** (e.g. `deposit-withdraw` or `send-deposit-wait-credit` for wallet pool / handover). After prod deploy, use **`get-protocols`** (or another `readonly` suite) only.
 
