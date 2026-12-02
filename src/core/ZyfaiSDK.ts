@@ -200,8 +200,10 @@ import {
   type SigningParams,
 } from "../utils/safe-account";
 import {
+  NESTED_SAFE_RESUME_WINDOW_MS,
   assertParentSafeDeployedOnChain,
-  findExecutedSafeTransferHash,
+  findSafeTransferByHash,
+  findSafeTransferProposal,
   waitForSafeTransferExecution,
 } from "../utils/nested-safe-deposit";
 import {
@@ -1689,6 +1691,13 @@ export class ZyfaiSDK {
         chainConfig.publicClient,
       );
 
+      if (accountType === "Safe") {
+        await this.assertOwnerSafeOnSessionChains(
+          userAddress as Address,
+          sessions,
+        );
+      }
+
       const signingParams: SigningParams = {
         permitGenericPolicy,
         ignoreSecurityAttestations: accountType === "Safe",
@@ -1735,6 +1744,44 @@ export class ZyfaiSDK {
    * Internal method to sign session key
    * @private
    */
+  /**
+   * A nested Safe owner signs one MultiChainSession covering every chain in the
+   * session configuration, and the child validates that signature against the
+   * owner through ERC-1271 on each of them. A chain where the owner has no code
+   * would accept the signature nowhere, so refuse rather than sign it.
+   *
+   * The session list is not filtered here: the execution API rebuilds the digest
+   * from its own configuration, so dropping a chain client-side would change the
+   * hash and the signature would be rejected everywhere.
+   * @private
+   */
+  private async assertOwnerSafeOnSessionChains(
+    ownerAddress: Address,
+    sessions: Session[],
+  ): Promise<void> {
+    const chainIds = [
+      ...new Set(sessions.map((session) => Number(session.chainId))),
+    ].filter(isSupportedChain);
+
+    const missing: number[] = [];
+    await Promise.all(
+      chainIds.map(async (id) => {
+        const { publicClient } = getChainConfig(id, this.rpcUrls);
+        const code = await publicClient.getCode({ address: ownerAddress });
+        if (!code || code === "0x") missing.push(id);
+      }),
+    );
+
+    if (missing.length > 0) {
+      throw new Error(
+        `Owner Safe ${ownerAddress} has no code on chain(s) ${missing
+          .sort((a, b) => a - b)
+          .join(", ")} covered by the session configuration. ` +
+          `Deploy the Safe there, or restrict the user's chains, before signing the session.`,
+      );
+    }
+  }
+
   private async signSessionKey(
     userAddress: string,
     chainId: SupportedChainId,
@@ -2403,6 +2450,15 @@ export class ZyfaiSDK {
         userAddress as Address,
         chainConfig.publicClient,
       );
+      if (ownerType !== "EOA" && ownerType !== "Safe") {
+        // Either a contract that is not a Safe, or the code read failed. Both
+        // leave the routing undecided, and falling through would send the
+        // transfer down the EOA path.
+        throw new Error(
+          `Could not resolve the account type of ${userAddress} on chain ${chainId}: ` +
+            `it is neither an EOA nor a Safe, or the RPC read failed. No deposit was sent.`,
+        );
+      }
 
       const [isDeployed, currentSafeBalance] = await Promise.all([
         isSafeDeployed(safeAddress, chainConfig.publicClient),
@@ -2489,45 +2545,48 @@ export class ZyfaiSDK {
       }
 
       if (ownerType === "Safe") {
-        const existingHash = await findExecutedSafeTransferHash({
-          parentSafe: userAddress as Address,
-          childSafe: safeAddress,
-          chainId,
-          amount: amountBigInt,
-        });
-        if (existingHash) {
-          const registration = await this.registerDeposit(
-            chainId,
-            existingHash,
-            amount,
-            token,
-          );
-          return {
-            success: true,
-            txHash: existingHash,
-            smartWallet: safeAddress,
-            amount: amountBigInt.toString(),
-            route: "direct",
-            registration,
-          };
-        }
-
-        await walletClient.writeContract({
-          address: token as Address,
-          abi: erc20TransferWriteAbi(assetSymbol),
-          functionName: "transfer",
-          args: [safeAddress, amountBigInt],
-          chain: chainConfig.chain,
-          account: walletClient.account!,
-        });
-
-        const executedHash = await waitForSafeTransferExecution({
+        // A call that timed out waiting for co-signers is resumed by calling again.
+        // Adopt the transfer already proposed instead of proposing a second one.
+        const since = new Date(Date.now() - NESTED_SAFE_RESUME_WINDOW_MS);
+        const inFlight = await findSafeTransferProposal({
           parentSafe: userAddress as Address,
           childSafe: safeAddress,
           chainId,
           tokenAddress: token as Address,
           amount: amountBigInt,
+          since,
         });
+
+        let safeTxHash = inFlight?.safeTxHash;
+        if (!inFlight) {
+          const proposed = await walletClient.writeContract({
+            address: token as Address,
+            abi: erc20TransferWriteAbi(assetSymbol),
+            functionName: "transfer",
+            args: [safeAddress, amountBigInt],
+            chain: chainConfig.chain,
+            account: walletClient.account!,
+          });
+          // A Safe wallet returns the safeTxHash of the proposal, not an on-chain
+          // hash. Polling on it is exact; when the service does not know it the
+          // wait falls back to scanning this Safe's transactions.
+          safeTxHash = (
+            await findSafeTransferByHash({ chainId, safeTxHash: proposed })
+          )?.safeTxHash;
+        }
+
+        const executedHash =
+          inFlight?.isExecuted && inFlight.transactionHash
+            ? inFlight.transactionHash
+            : await waitForSafeTransferExecution({
+                parentSafe: userAddress as Address,
+                childSafe: safeAddress,
+                chainId,
+                tokenAddress: token as Address,
+                amount: amountBigInt,
+                safeTxHash,
+                since,
+              });
 
         const registration = await this.registerDeposit(
           chainId,

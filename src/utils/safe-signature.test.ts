@@ -1,4 +1,8 @@
 import { describe, expect, it } from "vitest";
+import {
+  SMART_SESSIONS_ADDRESS,
+  getSmartSessionsValidator,
+} from "@rhinestone/module-sdk";
 import type { Address, Hex } from "viem";
 import {
   buildMultiChainSessionTypedData,
@@ -23,23 +27,74 @@ describe("buildSafeSignatureBytes", () => {
 });
 
 describe("wrapNestedSafeOwnerSignature", () => {
-  it("prepends validator from Rhinestone-shaped signatures", () => {
-    const inner =
-      "0x81d4b4981670cb18f99f0b4a66446df1bf5b204d24cfcb659bf38ba27a4359b5711649ec2423c5e1247245eba2964679b6a1dbb85c992ae40b9b00c6935b02ff1b" as Hex;
-    const raw = `${VALIDATOR}${inner.slice(2)}` as Hex;
-    const wrapped = wrapNestedSafeOwnerSignature(PARENT, raw);
-    expect(wrapped.toLowerCase().startsWith(VALIDATOR.toLowerCase())).toBe(true);
+  const ECDSA =
+    "0x81d4b4981670cb18f99f0b4a66446df1bf5b204d24cfcb659bf38ba27a4359b5711649ec2423c5e1247245eba2964679b6a1dbb85c992ae40b9b00c6935b02ff1b" as Hex;
+
+  it("does not duplicate a validator the wallet already prefixed", () => {
+    const raw = `${VALIDATOR}${ECDSA.slice(2)}` as Hex;
+    const wrapped = wrapNestedSafeOwnerSignature(PARENT, raw, VALIDATOR);
+    expect(wrapped.toLowerCase().startsWith(VALIDATOR.toLowerCase())).toBe(
+      true,
+    );
+    expect(wrapped.toLowerCase()).toBe(
+      wrapNestedSafeOwnerSignature(PARENT, ECDSA, VALIDATOR).toLowerCase(),
+    );
   });
 
-  it("uses session validator when raw signature is a plain ECDSA blob", () => {
-    const ecdsa =
-      "0x81d4b4981670cb18f99f0b4a66446df1bf5b204d24cfcb659bf38ba27a4359b5711649ec2423c5e1247245eba2964679b6a1dbb85c992ae40b9b00c6935b02ff1b" as Hex;
-    const wrapped = wrapNestedSafeOwnerSignature(PARENT, ecdsa, VALIDATOR);
-    expect(wrapped.toLowerCase().startsWith(VALIDATOR.toLowerCase())).toBe(true);
+  it("prepends the session validator to a plain ECDSA blob", () => {
+    const wrapped = wrapNestedSafeOwnerSignature(PARENT, ECDSA, VALIDATOR);
+    expect(wrapped.toLowerCase().startsWith(VALIDATOR.toLowerCase())).toBe(
+      true,
+    );
+  });
+
+  it("never routes the signature to the parent Safe instead of a validator", () => {
+    const longSignature = `0x${"ab".repeat(100)}` as Hex;
+    const wrapped = wrapNestedSafeOwnerSignature(
+      PARENT,
+      longSignature,
+      VALIDATOR,
+    );
+    expect(wrapped.toLowerCase().startsWith(VALIDATOR.toLowerCase())).toBe(
+      true,
+    );
+    expect(wrapped.toLowerCase().startsWith(PARENT.toLowerCase())).toBe(false);
   });
 });
 
 describe("buildMultiChainSessionTypedData", () => {
+  const session = () =>
+    ({
+      chainId: 1n,
+      sessionValidator: VALIDATOR,
+      sessionValidatorInitData: "0x" as const,
+      salt: `0x${"11".repeat(32)}` as `0x${string}`,
+      permitERC4337Paymaster: false,
+      userOpPolicies: [],
+      erc7739Policies: {
+        allowedERC7739Content: [],
+        erc1271Policies: [],
+      },
+      actions: [],
+    }) as never;
+
+  it("signs the SmartSessions this module-sdk addresses, not the pool's", () => {
+    const typedData = buildMultiChainSessionTypedData({
+      childSafeAddress: CHILD,
+      sessions: [session()],
+      sessionNonces: [2n],
+      permitGenericPolicy: true,
+    });
+    // getSessionNonce reads the nonce on this instance and the execution API
+    // rebuilds the digest with the same one. POOL_SMART_SESSIONS is the 0.4.0
+    // deployment; signing it produces a hash session-keys/add rejects.
+    const POOL_SMART_SESSIONS = "0x00000000008bDABA73cD9815d79069c247Eb4bDA";
+    const signed = typedData.message.sessionsAndChainIds[0].session.smartSession;
+    expect(signed).toBe(SMART_SESSIONS_ADDRESS);
+    expect(signed).toBe(getSmartSessionsValidator({}).address);
+    expect(signed).not.toBe(POOL_SMART_SESSIONS);
+  });
+
   it("targets the child Safe account address", () => {
     const session = {
       chainId: 1n,

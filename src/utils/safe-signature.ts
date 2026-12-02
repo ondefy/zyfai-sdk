@@ -3,7 +3,7 @@
  * Mirrors monorepo nested-safe.utils without @safe-global/protocol-kit.
  */
 
-import type { Session } from "@rhinestone/module-sdk";
+import { SMART_SESSIONS_ADDRESS, type Session } from "@rhinestone/module-sdk";
 import {
   type Address,
   type Hex,
@@ -11,7 +11,6 @@ import {
   concat,
   getAddress,
 } from "viem";
-import { SMART_SESSIONS_VALIDATOR } from "../config/modules";
 
 const EMPTY_DATA = "0x" as const;
 const SIGNATURE_LENGTH_BYTES = 65;
@@ -61,21 +60,27 @@ export function buildSafeSignatureBytes(signatures: SafeSigPart[]): Hex {
   return `0x${signatureBytes}${dynamicBytes}` as Hex;
 }
 
+/**
+ * Prefix the session validator and wrap the owner's signature as an ERC-1271
+ * contract signature from the parent Safe.
+ *
+ * The validator is required: defaulting to the parent Safe would route the
+ * signature to an address that is not a validator, and the account would
+ * reject it with no indication of why.
+ */
 export function wrapNestedSafeOwnerSignature(
   parentSafe: Address,
   rawSignature: Hex,
-  fallbackValidator?: Address,
+  validator: Address,
 ): Hex {
   const normalizedParent = getAddress(parentSafe);
-  const hasValidatorPrefix = rawSignature.length > 132;
-  const validator = (
-    hasValidatorPrefix
-      ? rawSignature.slice(0, 42)
-      : fallbackValidator ?? normalizedParent
-  ) as Address;
-  const inner = (
-    hasValidatorPrefix ? (`0x${rawSignature.slice(42)}` as Hex) : rawSignature
-  ) as Hex;
+  const normalizedValidator = getAddress(validator);
+  // Some wallets return the signature already prefixed with the validator.
+  const inner = rawSignature
+    .toLowerCase()
+    .startsWith(normalizedValidator.toLowerCase())
+    ? (`0x${rawSignature.slice(42)}` as Hex)
+    : rawSignature;
 
   const safeSignature: SafeSigPart = {
     signer: normalizedParent,
@@ -83,7 +88,10 @@ export function wrapNestedSafeOwnerSignature(
     isContractSignature: true,
   };
 
-  return concat([validator, buildSafeSignatureBytes([safeSignature])]);
+  return concat([
+    normalizedValidator,
+    buildSafeSignatureBytes([safeSignature]),
+  ]);
 }
 
 export function buildMultiChainSessionTypedData(params: {
@@ -93,7 +101,12 @@ export function buildMultiChainSessionTypedData(params: {
   permitGenericPolicy: boolean;
   smartSessionAddress?: Address;
 }) {
-  const smartSession = params.smartSessionAddress ?? SMART_SESSIONS_VALIDATOR;
+  // Must be the SmartSessions this module-sdk version addresses: `getSessionNonce`
+  // reads the nonce there, and the execution API rebuilds `permissionEnableHash`
+  // with the same version. The pool's 0.4.0 address yields a different digest and
+  // `session-keys/add` rejects the signature.
+  const smartSession =
+    params.smartSessionAddress ?? (SMART_SESSIONS_ADDRESS as Address);
   return {
     domain: {
       name: "SmartSession",
