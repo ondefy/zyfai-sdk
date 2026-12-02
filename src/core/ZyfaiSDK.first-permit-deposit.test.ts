@@ -31,7 +31,7 @@ vi.mock("../config/chains", async (importOriginal) => {
     ...config,
     getChainConfig: (...args: Parameters<typeof config.getChainConfig>) => ({
       ...config.getChainConfig(...args),
-      publicClient: { waitForTransactionReceipt },
+      publicClient: { waitForTransactionReceipt, getCode: async () => "0x" },
     }),
   };
 });

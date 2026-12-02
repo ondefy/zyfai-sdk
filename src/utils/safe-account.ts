@@ -449,8 +449,14 @@ async function signNestedOwnerSessionKey(
     permitGenericPolicy,
   });
 
-  const rawSignature = await signMultiChainSessionTypedData(owner, typedData);
   const sessionValidator = sessions[0]?.sessionValidator as Address | undefined;
+  if (!sessionValidator) {
+    throw new Error(
+      "Session configuration has no sessionValidator. The nested Safe signature cannot be routed to a validator.",
+    );
+  }
+
+  const rawSignature = await signMultiChainSessionTypedData(owner, typedData);
   const signature = wrapNestedSafeOwnerSignature(
     safeOwnerAddress,
     rawSignature,
