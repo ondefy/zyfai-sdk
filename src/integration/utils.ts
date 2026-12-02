@@ -3,17 +3,13 @@ import type { Address, Chain, Hex } from "viem";
 import {
   createPublicClient,
   createWalletClient,
-  encodeAbiParameters,
   getAddress,
-  hashMessage,
-  hashTypedData,
   http,
   isAddress,
-  parseAbi,
-  stringToHex,
 } from "viem";
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
 import { ERC20_ABI } from "../config/abis";
+import { createSafeOwnerProvider } from "../providers/safe-owner";
 import {
   type BackendEnvironment,
   getDataApiBaseUrl,
@@ -689,21 +685,6 @@ export function canOptInHistoryRebalance(row: HistoryEntry): boolean {
 }
 
 const NESTED_SAFE_ADDRESS_ENV = "NESTED_SAFE_ADDRESS";
-const EIP1271_MAGIC_VALUE = "0x1626ba7e";
-const ZERO_ADDRESS = "0x0000000000000000000000000000000000000000" as Address;
-
-const NESTED_SAFE_ABI = parseAbi([
-  "function getThreshold() view returns (uint256)",
-  "function getOwners() view returns (address[])",
-  "function nonce() view returns (uint256)",
-  "function getMessageHash(bytes message) view returns (bytes32)",
-  "function getTransactionHash(address to, uint256 value, bytes data, uint8 operation, uint256 safeTxGas, uint256 baseGas, uint256 gasPrice, address gasToken, address refundReceiver, uint256 _nonce) view returns (bytes32)",
-  "function execTransaction(address to, uint256 value, bytes data, uint8 operation, uint256 safeTxGas, uint256 baseGas, uint256 gasPrice, address gasToken, address refundReceiver, bytes signatures) payable returns (bool)",
-  "function isValidSignature(bytes32 _dataHash, bytes _signature) view returns (bytes4)",
-]);
-
-type Eip712Field = { name: string; type: string };
-type Eip712Types = Record<string, readonly Eip712Field[]>;
 
 /** Skip `nested-safe-deposit` when the parent Safe fixture is absent or not an address. */
 export function skipNestedSafeAddressReason(): string | undefined {
@@ -720,20 +701,12 @@ export function skipNestedSafeAddressReason(): string | undefined {
   return undefined;
 }
 
-export type NestedSafeDepositProvider = {
-  request: (args: {
-    method: string;
-    params?: readonly unknown[] | undefined;
-  }) => Promise<unknown>;
-};
-
 /**
- * EIP-1193 provider whose account is `NESTED_SAFE_ADDRESS`.
- * `PRIVATE_KEY` must be an owner and the Safe threshold must be 1.
- * Signing matches Safe `isValidSignature(bytes32)`, and sends execute via `execTransaction`.
+ * Test fixture for {@link createSafeOwnerProvider}.
+ * Reads `NESTED_SAFE_ADDRESS` and `PRIVATE_KEY` from `.env.test`.
  */
 export async function createNestedSafeDepositProvider(chain: Chain): Promise<{
-  provider: NestedSafeDepositProvider;
+  provider: Awaited<ReturnType<typeof createSafeOwnerProvider>>;
   safeAddress: Address;
   ownerAddress: Address;
 }> {
@@ -747,249 +720,17 @@ export async function createNestedSafeDepositProvider(chain: Chain): Promise<{
   }
 
   const safeAddress = getAddress(rawSafe);
-  const ownerAccount = privateKeyToAccount(rawKey as Hex);
-  const publicClient = createPublicClient({ chain, transport: http() });
-  const ownerWallet = createWalletClient({
-    account: ownerAccount,
+  const owner = privateKeyToAccount(rawKey as Hex);
+  const provider = await createSafeOwnerProvider({
+    safeAddress,
+    owner,
     chain,
-    transport: http(),
   });
-
-  const code = await publicClient.getCode({ address: safeAddress });
-  if (!code || code === "0x") {
-    throw new Error(
-      `${NESTED_SAFE_ADDRESS_ENV} ${safeAddress} has no code on chain ${chain.id}`,
-    );
-  }
-
-  const [threshold, owners] = await Promise.all([
-    publicClient.readContract({
-      address: safeAddress,
-      abi: NESTED_SAFE_ABI,
-      functionName: "getThreshold",
-    }),
-    publicClient.readContract({
-      address: safeAddress,
-      abi: NESTED_SAFE_ABI,
-      functionName: "getOwners",
-    }),
-  ]);
-  if (threshold !== 1n) {
-    throw new Error(
-      `${NESTED_SAFE_ADDRESS_ENV} threshold is ${threshold.toString()}. ` +
-        "This suite signs with PRIVATE_KEY alone, so the Safe must be threshold 1.",
-    );
-  }
-  const ownerAddress = ownerAccount.address;
-  if (!owners.some((owner) => getAddress(owner) === ownerAddress)) {
-    throw new Error(
-      `${ownerAddress} is not an owner of ${NESTED_SAFE_ADDRESS_ENV} ${safeAddress}`,
-    );
-  }
-
-  const signSafeDigest = async (dataHash: Hex): Promise<Hex> => {
-    const encoded = encodeAbiParameters([{ type: "bytes32" }], [dataHash]);
-    const messageHash = await publicClient.readContract({
-      address: safeAddress,
-      abi: NESTED_SAFE_ABI,
-      functionName: "getMessageHash",
-      args: [encoded],
-    });
-    return ownerAccount.sign({ hash: messageHash });
+  return {
+    provider,
+    safeAddress,
+    ownerAddress: owner.address,
   };
-
-  const probeHash = hashMessage("zyfai nested safe deposit");
-  const probeSignature = await signSafeDigest(probeHash);
-  const magic = await publicClient.readContract({
-    address: safeAddress,
-    abi: NESTED_SAFE_ABI,
-    functionName: "isValidSignature",
-    args: [probeHash, probeSignature],
-  });
-  if (magic.toLowerCase() !== EIP1271_MAGIC_VALUE) {
-    throw new Error(
-      `Safe ${safeAddress} rejected the owner signature (isValidSignature returned ${magic})`,
-    );
-  }
-
-  const executeFromSafe = async (tx: {
-    to: Address;
-    data: Hex;
-    value: bigint;
-  }): Promise<Hex> => {
-    const nonce = await publicClient.readContract({
-      address: safeAddress,
-      abi: NESTED_SAFE_ABI,
-      functionName: "nonce",
-    });
-    const safeTxHash = await publicClient.readContract({
-      address: safeAddress,
-      abi: NESTED_SAFE_ABI,
-      functionName: "getTransactionHash",
-      args: [
-        tx.to,
-        tx.value,
-        tx.data,
-        0,
-        0n,
-        0n,
-        0n,
-        ZERO_ADDRESS,
-        ZERO_ADDRESS,
-        nonce,
-      ],
-    });
-    const signature = await ownerAccount.sign({ hash: safeTxHash });
-    const hash = await ownerWallet.writeContract({
-      address: safeAddress,
-      abi: NESTED_SAFE_ABI,
-      functionName: "execTransaction",
-      args: [
-        tx.to,
-        tx.value,
-        tx.data,
-        0,
-        0n,
-        0n,
-        0n,
-        ZERO_ADDRESS,
-        ZERO_ADDRESS,
-        signature,
-      ],
-    });
-    const receipt = await publicClient.waitForTransactionReceipt({ hash });
-    if (receipt.status !== "success") {
-      throw new Error(`Safe transaction reverted: ${hash}`);
-    }
-    return hash;
-  };
-
-  const provider: NestedSafeDepositProvider = {
-    async request({ method, params }) {
-      if (method === "eth_requestAccounts" || method === "eth_accounts") {
-        return [safeAddress];
-      }
-      if (method === "personal_sign" || method === "eth_sign") {
-        return signSafeDigest(personalSignDigest(params));
-      }
-      if (
-        method === "eth_signTypedData_v4" ||
-        method === "eth_signTypedData"
-      ) {
-        return signSafeDigest(typedDataDigest(params));
-      }
-      if (
-        method === "eth_sendTransaction" ||
-        method === "wallet_sendTransaction"
-      ) {
-        return executeFromSafe(readSafeTransaction(params));
-      }
-      return publicClient.request({
-        method: method as "eth_chainId",
-        params: (params ?? []) as never,
-      });
-    },
-  };
-
-  return { provider, safeAddress, ownerAddress };
-}
-
-function personalSignDigest(params: readonly unknown[] | undefined): Hex {
-  const [first, second] = params ?? [];
-  const message = typeof first === "string" && isAddress(first) ? second : first;
-  const hex =
-    typeof message === "string" && message.startsWith("0x")
-      ? (message as Hex)
-      : stringToHex(String(message ?? ""));
-  return hashMessage({ raw: hex });
-}
-
-function typedDataDigest(params: readonly unknown[] | undefined): Hex {
-  const [first, second] = params ?? [];
-  const payload = typeof first === "string" && isAddress(first) ? second : first;
-  const parsed =
-    typeof payload === "string"
-      ? (JSON.parse(payload) as {
-          domain?: Record<string, unknown>;
-          types: Eip712Types;
-          primaryType: string;
-          message: Record<string, unknown>;
-        })
-      : (payload as {
-          domain?: Record<string, unknown>;
-          types: Eip712Types;
-          primaryType: string;
-          message: Record<string, unknown>;
-        });
-  const types = { ...parsed.types };
-  delete types.EIP712Domain;
-  const domain = { ...(parsed.domain ?? {}) };
-  if (typeof domain.chainId === "string") {
-    domain.chainId = BigInt(domain.chainId);
-  }
-  return hashTypedData({
-    domain,
-    types,
-    primaryType: parsed.primaryType,
-    message: coerceEip712Value(
-      parsed.primaryType,
-      parsed.message,
-      types,
-    ) as Record<string, unknown>,
-  });
-}
-
-function coerceEip712Value(
-  type: string,
-  value: unknown,
-  types: Eip712Types,
-): unknown {
-  if (value == null) return value;
-  const array = type.match(/^(.*)\[(\d*)\]$/);
-  if (array) {
-    if (!Array.isArray(value)) return value;
-    return value.map((item) => coerceEip712Value(array[1], item, types));
-  }
-  const struct = types[type];
-  if (struct) {
-    if (typeof value !== "object" || Array.isArray(value)) return value;
-    const record = value as Record<string, unknown>;
-    const next: Record<string, unknown> = {};
-    for (const field of struct) {
-      next[field.name] = coerceEip712Value(field.type, record[field.name], types);
-    }
-    return next;
-  }
-  if (/^u?int\d*$/.test(type)) {
-    if (typeof value === "bigint") return value;
-    if (typeof value === "string" || typeof value === "number") {
-      return BigInt(value);
-    }
-  }
-  return value;
-}
-
-function readSafeTransaction(params: readonly unknown[] | undefined): {
-  to: Address;
-  data: Hex;
-  value: bigint;
-} {
-  const tx = (Array.isArray(params) ? params[0] : undefined) as
-    | { to?: string; data?: string; value?: string | bigint | number }
-    | undefined;
-  if (!tx?.to || !isAddress(tx.to)) {
-    throw new Error("Safe transaction is missing a destination");
-  }
-  const data =
-    typeof tx.data === "string" && tx.data.startsWith("0x")
-      ? (tx.data as Hex)
-      : ("0x" as Hex);
-  let value = 0n;
-  if (typeof tx.value === "bigint") value = tx.value;
-  else if (typeof tx.value === "number" || typeof tx.value === "string") {
-    value = BigInt(tx.value);
-  }
-  return { to: getAddress(tx.to), data, value };
 }
 
 export { pollUntil } from "../utils/poll";
