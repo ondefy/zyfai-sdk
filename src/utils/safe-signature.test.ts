@@ -3,10 +3,11 @@ import {
   SMART_SESSIONS_ADDRESS,
   getSmartSessionsValidator,
 } from "@rhinestone/module-sdk";
-import type { Address, Hex } from "viem";
+import { hashTypedData, type Address, type Hex, type WalletClient } from "viem";
 import {
   buildMultiChainSessionTypedData,
   buildSafeSignatureBytes,
+  signMultiChainSessionTypedData,
   wrapNestedSafeOwnerSignature,
 } from "./safe-signature";
 
@@ -121,5 +122,30 @@ describe("buildMultiChainSessionTypedData", () => {
     );
     expect(typedData.message.sessionsAndChainIds[0].session.permissions
       .ignoreSecurityAttestations).toBe(true);
+  });
+});
+describe("signMultiChainSessionTypedData", () => {
+  it("signs the EIP-191 prefix of the typed-data digest, not the digest", async () => {
+    const typedData = buildMultiChainSessionTypedData({
+      childSafeAddress: CHILD,
+      sessions: [],
+      sessionNonces: [],
+      permitGenericPolicy: true,
+    });
+    let signedRaw: Hex | undefined;
+    const walletClient = {
+      account: { address: PARENT },
+      signMessage: async ({ message }: { message: { raw: Hex } }) => {
+        signedRaw = message.raw;
+        return "0xdead" as Hex;
+      },
+      signTypedData: async () => {
+        throw new Error("must not sign the bare typed-data digest");
+      },
+    } as unknown as WalletClient;
+
+    await signMultiChainSessionTypedData(walletClient, typedData);
+
+    expect(signedRaw).toBe(hashTypedData(typedData));
   });
 });

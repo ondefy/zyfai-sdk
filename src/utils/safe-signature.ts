@@ -10,6 +10,7 @@ import {
   type WalletClient,
   concat,
   getAddress,
+  hashTypedData,
 } from "viem";
 
 const EMPTY_DATA = "0x" as const;
@@ -189,11 +190,12 @@ export async function signMultiChainSessionTypedData(
   if (!walletClient.account) {
     throw new Error("Wallet not connected. Please connect your wallet first.");
   }
-  return walletClient.signTypedData({
+  // Sign the EIP-191 prefix of the typed-data digest, not the digest itself. Safe7579 forwards
+  // `permissionEnableHash` unchanged to the validator, and OwnableValidator checks it through
+  // `ECDSA.toEthSignedMessageHash`, so the parent Safe is asked to validate the prefixed hash.
+  // Signing the bare digest yields a proof for the wrong hash and `session-keys/add` rejects it.
+  return walletClient.signMessage({
     account: walletClient.account,
-    domain: typedData.domain,
-    types: typedData.types,
-    primaryType: typedData.primaryType,
-    message: typedData.message,
+    message: { raw: hashTypedData(typedData) },
   });
 }

@@ -33,6 +33,10 @@ const TRANSFER_EVENT = parseAbiItem(
  * (`NESTED_SAFE_ADDRESS` + `PRIVATE_KEY`). One owner can propose and execute every parent-Safe
  * action in-process.
  *
+ * Intended nested flow (wallet pool stays off): connect as the parent Safe, `deploySafe` the
+ * child Zyfai Safe and enable its session, then `sendDeposit` and `withdrawFunds` back to the
+ * parent. A child that is already on chain still runs `deploySafe` (idempotent session path).
+ *
  * A **2-of-4** (or any threshold > 1) parent is not automated here: one `PRIVATE_KEY` cannot
  * satisfy the Safe. Integrators connect **as the parent Safe** (WalletConnect or Safe App) and
  * co-owners supply the missing signatures outside the SDK runtime. See the skipped case below.
@@ -80,7 +84,7 @@ describeIntegrationSuite(
        */
     });
 
-    it("deposits from a threshold-1 parent Safe and withdraws back to that Safe", async () => {
+    it("deploys the child Safe, deposits from a threshold-1 parent, and withdraws back", async () => {
       const parent = getAddress(process.env.NESTED_SAFE_ADDRESS!);
       const { provider, ownerAddress } = await createNestedSafeDepositProvider(
         base,
@@ -90,6 +94,28 @@ describeIntegrationSuite(
 
       expect(getAddress(connected)).toBe(parent);
       expect(getAddress(connected)).not.toBe(ownerAddress);
+
+      const publicClient = createPublicClient({ chain: base, transport: http() });
+
+      const deployed = await sdk.deploySafe(parent, CHAIN_ID, undefined, true);
+      expect(deployed.success).toBe(true);
+      expect(deployed.status).toBe("deployed");
+      expect(deployed.sessionKeyCreated).toBe(true);
+      const child = getAddress(deployed.safeAddress);
+      expect(child).not.toBe(parent);
+
+      const freshDeploy = deployed.txHash !== "0x0" && deployed.txHash !== "0x";
+      if (freshDeploy) {
+        const deployReceipt = await publicClient.waitForTransactionReceipt({
+          hash: deployed.txHash as Hex,
+        });
+        expect(deployReceipt.status).toBe("success");
+      }
+
+      const wallet = await sdk.getSmartWalletAddress(parent, CHAIN_ID);
+      expect(getAddress(wallet.address)).toBe(child);
+      expect(wallet.isDeployed).toBe(true);
+      expect(wallet.isOwner).toBe(true);
 
       const token = getAddress(getDefaultTokenAddress(CHAIN_ID));
       const sendStart = Date.now();
@@ -104,16 +130,14 @@ describeIntegrationSuite(
       expect(sent.success).toBe(true);
       expect(sent.route).toBe("direct");
       expect(sent.txHash).toMatch(/^0x[0-9a-fA-F]{64}$/);
-      expect(getAddress(sent.smartWallet)).not.toBe(parent);
+      expect(getAddress(sent.smartWallet)).toBe(child);
       expect(sent.registration.id.length).toBeGreaterThan(0);
 
-      const publicClient = createPublicClient({ chain: base, transport: http() });
       const receipt = await publicClient.waitForTransactionReceipt({
         hash: sent.txHash as Hex,
       });
       expect(receipt.status).toBe("success");
 
-      const child = getAddress(sent.smartWallet);
       const transferred = receipt.logs.some((log) => {
         if (getAddress(log.address) !== token) return false;
         try {
@@ -230,6 +254,8 @@ describeIntegrationSuite(
         userAddress: parent,
         ownerAddress,
         smartWallet: child,
+        deployTxHash: deployed.txHash,
+        freshDeploy,
         txHash: sent.txHash,
         depositId: sent.registration.id,
         depositAmount: DEPOSIT_AMOUNT.toString(),
