@@ -436,15 +436,26 @@ export class ZyfaiSDK {
     return loginResponse;
   }
 
-  /**
-   * Warn that a legacy method is deprecated in favor of sendDeposit.
-   * Predeployed wallets no longer require deploySafe / createSessionKey.
-   */
+  /** Warn that a deprecated compatibility method was called. */
   private warnDeprecatedOnboardingMethod(methodName: string): void {
     console.warn(
       `[ZyfaiSDK] ${methodName}() is deprecated for partner integrations. ` +
         `Prefer sendDeposit() — predeployed Safes and session keys are handled ` +
         `automatically on first deposit.`,
+    );
+  }
+
+  /**
+   * Warn only a pool wallet, which sendDeposit onboards on its own. A contract
+   * owner is never predeployed and reaches these methods through sendDeposit,
+   * so warning unconditionally tells that caller to use what it just called.
+   * Call after authentication, once `isPredeployed` is resolved.
+   */
+  private warnPredeployedOnboardingMethod(methodName: string): void {
+    if (!this.isPredeployed) return;
+    console.warn(
+      `[ZyfaiSDK] ${methodName}() is not needed for a predeployed wallet — ` +
+        `sendDeposit() deploys the Safe and enables the agent session on first deposit.`,
     );
   }
 
@@ -1391,9 +1402,10 @@ export class ZyfaiSDK {
   /**
    * Deploy Safe Smart Wallet for a user
    *
-   * @deprecated Prefer {@link ZyfaiSDK.sendDeposit}. Predeployed Safes and session keys are
-   * managed automatically on first deposit. This method remains available for
-   * legacy flows.
+   * Not needed for a predeployed (pool) wallet: {@link ZyfaiSDK.sendDeposit} deploys the Safe and
+   * enables the agent session on first deposit. Required for an owner that is not predeployed —
+   * a contract owner such as a nested Safe, or a legacy self-deployed wallet — where `sendDeposit`
+   * calls this method internally.
    *
    * @see {@link ZyfaiSDK.sendDeposit}
    *
@@ -1407,11 +1419,11 @@ export class ZyfaiSDK {
    *
    * @example
    * ```typescript
-   * // Preferred: sendDeposit handles predeployed wallet onboarding
+   * // Preferred: sendDeposit handles onboarding for every owner type
    * const sent = await sdk.sendDeposit(userAddress, 8453, amount, "USDC");
    * await sdk.waitForDepositCredit(sent.registration.id, 8453);
    *
-   * // Legacy: deploy with default conservative strategy
+   * // Explicit: deploy with default conservative strategy
    * await sdk.deploySafe(userAddress, 8453);
    * ```
    */
@@ -1421,7 +1433,6 @@ export class ZyfaiSDK {
     strategy?: Strategy,
     createSessionKey?: boolean,
   ): Promise<DeploySafeResponse> {
-    this.warnDeprecatedOnboardingMethod("deploySafe");
     try {
       // Validate inputs
       if (!userAddress) {
@@ -1434,6 +1445,7 @@ export class ZyfaiSDK {
 
       // Ensure user is authenticated (required for safe-deploy endpoint)
       await this.authenticateUser();
+      this.warnPredeployedOnboardingMethod("deploySafe");
 
       // Predeployed (pool) wallets are already deployed with the agent session
       // enabled by the pool. Never derive an address or send a deploy tx for
@@ -1576,10 +1588,7 @@ export class ZyfaiSDK {
       };
     } catch (error) {
       console.error("Safe deployment failed:", error);
-      throw new Error(
-        `Safe deployment failed: ${(error as Error).message}. ` +
-          `deploySafe() is deprecated — prefer sendDeposit() for predeployed wallet onboarding.`,
-      );
+      throw new Error(`Safe deployment failed: ${(error as Error).message}`);
     }
   }
 
@@ -1587,9 +1596,10 @@ export class ZyfaiSDK {
    * Create session key with auto-fetched configuration from Zyfai API
    * This is the simplified method that automatically fetches session configuration
    *
-   * @deprecated Prefer {@link ZyfaiSDK.sendDeposit}. Predeployed wallets already have the
-   * agent session enabled; session activation is handled after first deposit.
-   * This method remains available for legacy flows.
+   * Not needed for a predeployed (pool) wallet: its agent session is already enabled on-chain and
+   * {@link ZyfaiSDK.sendDeposit} records it after the first deposit. Required for an owner that is
+   * not predeployed — a contract owner such as a nested Safe, or a legacy self-deployed wallet —
+   * where `sendDeposit` calls this method internally.
    *
    * @see {@link ZyfaiSDK.sendDeposit}
    *
@@ -1601,11 +1611,11 @@ export class ZyfaiSDK {
    *
    * @example
    * ```typescript
-   * // Preferred: sendDeposit handles session onboarding for predeployed wallets
+   * // Preferred: sendDeposit handles session onboarding for every owner type
    * const sent = await sdk.sendDeposit(userAddress, 8453, amount, "USDC");
    * await sdk.waitForDepositCredit(sent.registration.id, 8453);
    *
-   * // Legacy:
+   * // Explicit:
    * const result = await sdk.createSessionKey(userAddress, 8453);
    * ```
    */
@@ -1613,11 +1623,11 @@ export class ZyfaiSDK {
     userAddress: string,
     chainId: SupportedChainId,
   ): Promise<SessionKeyResponse> {
-    this.warnDeprecatedOnboardingMethod("createSessionKey");
     try {
       // Authenticate to ensure user exists and JWT token is available
       // This also stores the userId and hasActiveSessionKey from the login response
       await this.authenticateUser();
+      this.warnPredeployedOnboardingMethod("createSessionKey");
 
       // Get userId from authentication (stored during login)
       if (!this.authenticatedUserId) {
@@ -1734,8 +1744,7 @@ export class ZyfaiSDK {
       };
     } catch (error) {
       throw new Error(
-        `Failed to create session key: ${(error as Error).message}. ` +
-          `createSessionKey() is deprecated — prefer sendDeposit() for predeployed wallet onboarding.`,
+        `Failed to create session key: ${(error as Error).message}`,
       );
     }
   }
