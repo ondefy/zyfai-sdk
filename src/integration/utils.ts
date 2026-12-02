@@ -1,8 +1,15 @@
 import { describe } from "vitest";
 import type { Address, Chain, Hex } from "viem";
-import { createPublicClient, createWalletClient, http } from "viem";
+import {
+  createPublicClient,
+  createWalletClient,
+  getAddress,
+  http,
+  isAddress,
+} from "viem";
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
 import { ERC20_ABI } from "../config/abis";
+import { createSafeOwnerProvider } from "../providers/safe-owner";
 import {
   type BackendEnvironment,
   getDataApiBaseUrl,
@@ -350,6 +357,8 @@ export type IntegrationSuiteOptions = {
    * `fresh_user` — master `PRIVATE_KEY` funds an ephemeral EOA + admin SDK key mint.
    */
   credentialGate?: IntegrationCredentialGate;
+  /** Extra skip after credentials and the production spend guard. */
+  additionalSkipReason?: () => string | undefined;
   timeout?: number;
 };
 
@@ -371,10 +380,11 @@ export function describeIntegrationSuite(
   defineTests: () => void,
 ): void {
   const gate = options.credentialGate ?? "persistent_wallet";
-  const skipReason = skipIntegrationSuiteReason(
-    options.spendProfile,
-    integrationCredentialSkipReason(gate),
-  );
+  const skipReason =
+    skipIntegrationSuiteReason(
+      options.spendProfile,
+      integrationCredentialSkipReason(gate),
+    ) ?? options.additionalSkipReason?.();
   warnIfIntegrationSkipped(skipReason, suiteId);
 
   const runner = describe.skipIf(skipReason !== undefined);
@@ -672,6 +682,55 @@ export function isAsyncWithdrawalHistory(row: HistoryEntry): boolean {
 /** Rows `rebalanceLegs` is allowed to flip from false to true. */
 export function canOptInHistoryRebalance(row: HistoryEntry): boolean {
   return isAsyncWithdrawalHistory(row) || row.action === "Deposit to protocol";
+}
+
+const NESTED_SAFE_ADDRESS_ENV = "NESTED_SAFE_ADDRESS";
+
+/** Skip `nested-safe-deposit` when the parent Safe fixture is absent or not an address. */
+export function skipNestedSafeAddressReason(): string | undefined {
+  const raw = process.env[NESTED_SAFE_ADDRESS_ENV]?.trim();
+  if (!raw) {
+    return (
+      `missing ${NESTED_SAFE_ADDRESS_ENV} — threshold-1 Base Safe that PRIVATE_KEY owns ` +
+      "(omit to skip nested-safe-deposit)"
+    );
+  }
+  if (!isAddress(raw)) {
+    return `${NESTED_SAFE_ADDRESS_ENV} must be an Ethereum address`;
+  }
+  return undefined;
+}
+
+/**
+ * Test fixture for {@link createSafeOwnerProvider}.
+ * Reads `NESTED_SAFE_ADDRESS` and `PRIVATE_KEY` from `.env.test`.
+ */
+export async function createNestedSafeDepositProvider(chain: Chain): Promise<{
+  provider: Awaited<ReturnType<typeof createSafeOwnerProvider>>;
+  safeAddress: Address;
+  ownerAddress: Address;
+}> {
+  const rawSafe = process.env[NESTED_SAFE_ADDRESS_ENV]?.trim();
+  const rawKey = process.env.PRIVATE_KEY?.trim();
+  if (!rawSafe || !isAddress(rawSafe)) {
+    throw new Error(`${NESTED_SAFE_ADDRESS_ENV} must be set to a Safe address`);
+  }
+  if (!rawKey || !PRIVATE_KEY_RE.test(rawKey)) {
+    throw new Error("PRIVATE_KEY must be a 32-byte hex string");
+  }
+
+  const safeAddress = getAddress(rawSafe);
+  const owner = privateKeyToAccount(rawKey as Hex);
+  const provider = await createSafeOwnerProvider({
+    safeAddress,
+    owner,
+    chain,
+  });
+  return {
+    provider,
+    safeAddress,
+    ownerAddress: owner.address,
+  };
 }
 
 export { pollUntil } from "../utils/poll";

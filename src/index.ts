@@ -15,7 +15,7 @@
  * Pass the user's **EOA** as `userAddress` on execution methods, never the Safe.
  * Deposit amounts use **least units** (USDC/EURC: 6 decimals, WETH: 18).
  *
- * Secondary exports: {@link createBankrProvider}, chain helpers, environment URL
+ * Secondary exports: {@link createBankrProvider}, {@link createSafeOwnerProvider}, chain helpers, environment URL
  * maps, vault/module reference constants, and shared types.
  *
  * @packageDocumentation
@@ -36,6 +36,15 @@ export {
   type BankrProviderConfig,
   type BankrProvider,
 } from "./providers/bankr";
+
+/** EIP-1193 provider for a threshold-1 Safe, signed by the owner's connected wallet. */
+export {
+  createSafeOwnerProvider,
+  type SafeOwnerProviderConfig,
+  type SafeOwnerProvider,
+  type SafeOwnerWallet,
+  type SafeOwnerEip1193,
+} from "./providers/safe-owner";
 
 /** Supported chains, RPC helpers, and default token addresses. */
 export {

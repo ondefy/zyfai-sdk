@@ -18,7 +18,8 @@ Public API comments follow the [TSDoc](https://tsdoc.org/) grammar so TypeDoc, I
 3. **`@param` / `@returns`** — every parameter and return value; use `{@link TypeName}` where helpful.
 4. **`@throws`** — intentional `Error` cases (match thrown messages).
 5. **`@example`** — one fenced `typescript` block; prefer `connectAccount` → `sendDeposit` → `waitForDepositCredit`.
-6. **`@deprecated` + `@see`** — legacy onboarding (`deploySafe`, `createSessionKey`, `depositFunds`).
+6. **`@deprecated` + `@see`** — compatibility entry points (`depositFunds`). Not `deploySafe` or
+   `createSessionKey`: `sendDeposit` calls them for owners that are not predeployed.
 
 Use **`@internal`** on integration-only config and private helpers (hidden by TypeDoc `excludeInternal`).
 

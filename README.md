@@ -285,6 +285,40 @@ const provider = await connector.getProvider();
 await sdk.connectAccount(provider); // Uses provider's current chain
 ```
 
+**Nested Safe owners (multisig treasury):** connect the parent Safe, then pass the **parent Safe
+address** (not an owner EOA) as `userAddress` on `sendDeposit`. Use a `chainId` where that Safe
+is deployed (for example Ethereum `1` when the treasury only exists on mainnet). The SDK deploys
+a child Zyfai Safe owned by the parent, enables the agent session with EIP-712
+`MultiChainSession` signing, and proposes an ERC-20 `transfer` from the parent. The SDK polls
+Safe Transaction Service and registers the on-chain hash when execution completes.
+
+A threshold above 1 connects through WalletConnect or the Safe App, which collects the other
+signatures. A threshold-1 Safe can connect from a script:
+
+```typescript
+import { createSafeOwnerProvider, ZyfaiSDK } from "@zyfai/sdk";
+import { createWalletClient, custom } from "viem";
+import { base } from "viem/chains";
+
+// `owner` is the wallet the user already connected. A private key is not required.
+const owner = createWalletClient({
+  chain: base,
+  transport: custom(window.ethereum),
+});
+const provider = await createSafeOwnerProvider({
+  safeAddress: "0xParentSafe",
+  owner,
+  chain: base,
+});
+const sdk = new ZyfaiSDK({ apiKey: process.env.ZYFAI_API_KEY! });
+const parent = await sdk.connectAccount(provider, 8453);
+await sdk.sendDeposit(parent, 8453, "100000", "USDC");
+```
+
+A 2-of-4 Safe does not use `createSafeOwnerProvider`. Connect that Safe with WalletConnect or
+the Safe App, pass the Safe address to `sendDeposit`, and the other owners confirm in the Safe
+UI. `sendDeposit` waits for that execution.
+
 ##### `disconnectAccount(): Promise<void>`
 
 Disconnect account and clear all authentication state.
@@ -327,7 +361,7 @@ Get the Smart Wallet (Safe) address for a user.
 
 ##### `deploySafe(userAddress: string, chainId: SupportedChainId, strategy?: Strategy): Promise<DeploySafeResponse>`
 
-> **Deprecated** for partner integrations. Prefer `sendDeposit()` — predeployed Safes and session keys are handled on first deposit. This method remains available for legacy flows and emits a console warning when called.
+> Not needed for a predeployed (pool) wallet: `sendDeposit()` deploys the Safe and enables the agent session on first deposit, and this method warns when called for one. Required for an owner that is not predeployed — a contract owner such as a nested Safe, or a legacy self-deployed wallet — where `sendDeposit()` calls it internally.
 
 Deploy a Safe smart wallet for a user. **Deployment is handled by the backend API**, which manages all RPC calls and bundler interactions. This avoids rate limiting issues.
 
@@ -458,9 +492,9 @@ it yourself. A matching hash proves what you sign, not that it is safe.
 
 Session keys enable delegated transaction execution without exposing the main private key.
 
-#### Simple Usage (Legacy — deprecated)
+#### Simple Usage
 
-> **Deprecated** for partner integrations. Prefer `sendDeposit()` — predeployed wallets already have the agent session enabled. This method remains available for legacy flows and emits a console warning when called.
+> Not needed for a predeployed (pool) wallet: its agent session is already enabled on-chain, `sendDeposit()` records it after the first deposit, and this method warns when called for one. Required for an owner that is not predeployed — a contract owner such as a nested Safe, or a legacy self-deployed wallet — where `sendDeposit()` calls it internally.
 
 The SDK automatically fetches optimal session configuration from Zyfai API:
 
@@ -492,7 +526,7 @@ console.log("User ID:", result.userId);
 - The SDK proactively checks if the user already has an active session key and returns early without requiring any signature if one exists
 - The user record must have `smartWallet` and `chainId` set (predeployed assignment / first deposit)
 - Protocol selection is **not** touched by `createSessionKey` — it's set by `deploySafe` and on the first `sendDeposit` call if USDC `chains` are still empty
-- **Deprecated**: prefer `sendDeposit()` for partner onboarding; `createSessionKey` remains for legacy flows
+- Prefer `sendDeposit()` for partner onboarding; `createSessionKey` stays the explicit entry point for owners that are not predeployed
 - When `alreadyActive` is `true`, `sessionKeyAddress` and `signature` are not available in the response
 
 ### 4. Send a Deposit
@@ -1646,6 +1680,7 @@ Vitest loads `.env.test` automatically (`vitest.config.ts`).
 | `LOCAL_SDK_API_KEYS_ADMIN_API_KEY` | Admin key for `POST /admin/sdk-api-keys` when `ZYFAI_ENV=local` |
 | `STAGING_SDK_API_KEYS_ADMIN_API_KEY` | Same when `ZYFAI_ENV=staging` |
 | `PRODUCTION_SDK_API_KEYS_ADMIN_API_KEY` | Same when `ZYFAI_ENV=production` |
+| `NESTED_SAFE_ADDRESS` | Optional parent Safe for `nested-safe-deposit`. Threshold 1 on Base, `PRIVATE_KEY` is an owner, at least 0.1 USDC on the Safe. Omit to skip that suite. |
 
 `ZYFAI_ENV` selects the API stack and which `*_ZYFAI_API_KEY` is passed to `integrationSdkConfig()`.
 
@@ -1676,6 +1711,7 @@ Each suite uses `describeIntegrationSuite()` from `utils.ts` with `spendProfile`
 | Read-only (e.g. `get-protocols`) | local, staging, production | `{ spendProfile: "readonly" }` |
 | Fresh funded user (`setupFreshFundedUser`) | local, staging | `{ spendProfile: "spends_funds", credentialGate: "fresh_user" }` — **0.1 USDC** per run |
 | Persistent wallet (`PRIVATE_KEY` EOA) | local, staging | `{ spendProfile: "spends_funds" }` (default `credentialGate: "persistent_wallet"`) |
+| Nested Safe deposit (`NESTED_SAFE_ADDRESS`) | local, staging | `{ spendProfile: "spends_funds", additionalSkipReason: skipNestedSafeAddressReason }` — **0.1 USDC** from the parent Safe, then withdrawn back to that Safe. `sendDeposit` polls Safe Transaction Service for up to 20 minutes. |
 
 Release prep on **staging**: run one file via workspace skill **[backend-smoke](../.cursor/skills/backend-smoke/SKILL.md)** (e.g. `deposit-withdraw` or `send-deposit-wait-credit` for wallet pool / handover). After prod deploy, use **`get-protocols`** (or another `readonly` suite) only.
 

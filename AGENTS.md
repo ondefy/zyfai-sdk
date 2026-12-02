@@ -43,7 +43,8 @@ Watch mode: `npx vitest src/integration/<feature-id>.integration.test.ts --fileP
 1. User connects EOA (`connectAccount` → SIWE).
 2. First `depositFunds` assigns a **pre-deployed Safe + session** from the wallet pool — do not
    document `deploySafe` / `createSessionKey` as required user steps.
-3. Pass the **EOA** as `userAddress`, never the Safe address.
+3. Pass the **EOA** as `userAddress` for pool onboarding. **Nested Safe owners** pass the parent
+   Safe address (same address returned from `connectAccount` when connected via Safe / WC).
 
 Legacy methods `deploySafe` and `createSessionKey` remain for backward compatibility but are
 deprecated for new integrations.

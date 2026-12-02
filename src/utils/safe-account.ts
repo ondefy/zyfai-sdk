@@ -34,6 +34,11 @@ import { ENDPOINTS } from "../config/endpoints";
 import { OWNABLE_VALIDATOR_ABI } from "../config/abis";
 import { OWNABLE_VALIDATOR } from "../config/modules";
 import type { InternalStrategy } from "./strategy";
+import {
+  buildMultiChainSessionTypedData,
+  signMultiChainSessionTypedData,
+  wrapNestedSafeOwnerSignature,
+} from "./safe-signature";
 
 export interface SafeAccountReadConfig {
   safeOwnerAddress: Address;
@@ -43,6 +48,8 @@ export interface SafeAccountReadConfig {
 
 export interface SafeAccountWriteConfig extends SafeAccountReadConfig {
   owner: WalletClient;
+  /** Deployed child Zyfai Safe from the execution API (required for nested owners). */
+  childSafeAddress?: Address;
 }
 
 export interface SafeDeploymentResult {
@@ -328,10 +335,24 @@ export const signSessionKey = async (
   allPublicClients?: PublicClient[],
   signingParams?: SigningParams
 ): Promise<{ signature: Hex; sessionNonces: bigint[] }> => {
-  const { owner, publicClient } = config;
+  const { owner, publicClient, safeOwnerAddress } = config;
 
   if (!owner || !owner.account) {
     throw new Error("Wallet not connected. Please connect your wallet first.");
+  }
+
+  const ownerAccountType = await getAccountType(
+    safeOwnerAddress,
+    publicClient,
+  );
+
+  if (ownerAccountType === "Safe") {
+    return signNestedOwnerSessionKey(
+      config,
+      sessions,
+      allPublicClients,
+      signingParams,
+    );
   }
 
   // Get the Safe account
@@ -383,6 +404,69 @@ export const signSessionKey = async (
       raw: sessionDetails.permissionEnableHash,
     },
   });
+
+  return {
+    signature,
+    sessionNonces,
+  };
+};
+
+async function signNestedOwnerSessionKey(
+  config: SafeAccountWriteConfig,
+  sessions: Session[],
+  allPublicClients?: PublicClient[],
+  signingParams?: SigningParams,
+): Promise<{ signature: Hex; sessionNonces: bigint[] }> {
+  const { owner, publicClient, safeOwnerAddress } = config;
+
+  const derivedChild = (await getSafeAccount(config)).address;
+  const childSafeAddress = getAddress(
+    config.childSafeAddress ?? derivedChild,
+  );
+  const account = getAccount({
+    address: childSafeAddress,
+    type: "safe",
+  });
+
+  const clients = allPublicClients || [publicClient];
+  const sessionNonces = await Promise.all(
+    sessions.map((session) => {
+      const sessionChainId = Number(session.chainId);
+      const client =
+        clients.find((c) => c.chain?.id === sessionChainId) || publicClient;
+
+      return getSessionNonce({
+        client,
+        account,
+        permissionId: getPermissionId({
+          session,
+        }),
+      });
+    }),
+  );
+
+  const permitGenericPolicy = signingParams?.permitGenericPolicy ?? true;
+
+  const typedData = buildMultiChainSessionTypedData({
+    childSafeAddress,
+    sessions,
+    sessionNonces,
+    permitGenericPolicy,
+  });
+
+  const sessionValidator = sessions[0]?.sessionValidator as Address | undefined;
+  if (!sessionValidator) {
+    throw new Error(
+      "Session configuration has no sessionValidator. The nested Safe signature cannot be routed to a validator.",
+    );
+  }
+
+  const rawSignature = await signMultiChainSessionTypedData(owner, typedData);
+  const signature = wrapNestedSafeOwnerSignature(
+    safeOwnerAddress,
+    rawSignature,
+    sessionValidator,
+  );
 
   return {
     signature,
