@@ -197,6 +197,22 @@ export const isOwnableValidatorOwner = async (
 };
 
 /**
+ * EIP-7702 delegation designator (`0xef0100` plus the delegated address).
+ * `eth_getCode` is non-empty, but the account is still an EOA.
+ */
+export const isEip7702Delegation = (
+  code: string | undefined | null,
+): boolean => !!code && code.toLowerCase().startsWith("0xef0100");
+
+/**
+ * True when the address has contract code that is not an EIP-7702 delegation.
+ * Used to decide a Safe contract-signature envelope. A delegated EOA stays raw.
+ */
+export const hasPersistentContractCode = (
+  code: string | undefined | null,
+): boolean => !!code && code !== "0x" && !isEip7702Delegation(code);
+
+/**
  * Gets the account type (EOA or Safe)
  */
 export const getAccountType = async (
@@ -206,15 +222,7 @@ export const getAccountType = async (
   try {
     const code = await publicClient.getCode({ address });
 
-    // If no code, it's an EOA, pass 7702 as well
-    if (!code || code === '0x' || code.length === 2) {
-      return "EOA";
-    }
-
-
-    // Check for EIP-7702 delegated EOA (bytecode starts with 0xef01)
-    // These are EOAs with code delegation, still controlled by private key
-    if (code.startsWith("0xef01")) {
+    if (!code || code === "0x" || code.length === 2 || isEip7702Delegation(code)) {
       return "EOA";
     }
 
@@ -329,16 +337,26 @@ export const deploySafeAccount = async (
         );
         return undefined;
       });
-    const signatureToSubmit =
-      ownerCode && ownerCode !== "0x"
-        ? buildSafeSignatureBytes([
-            {
-              signer: ownerAddress,
-              data: userOpSignature,
-              isContractSignature: true,
-            },
-          ])
-        : userOpSignature;
+    const delegatedEoa = isEip7702Delegation(ownerCode);
+    const wrapContractSignature = hasPersistentContractCode(ownerCode);
+    const ownerKind = delegatedEoa
+      ? "eip7702"
+      : wrapContractSignature
+        ? "contract"
+        : "eoa";
+    console.info(
+      `[ZyfaiSDK] safe-deploy signature chainId=${chainId} owner=${ownerAddress} ` +
+        `ownerKind=${ownerKind} wrapped=${wrapContractSignature}`,
+    );
+    const signatureToSubmit = wrapContractSignature
+      ? buildSafeSignatureBytes([
+          {
+            signer: ownerAddress,
+            data: userOpSignature,
+            isContractSignature: true,
+          },
+        ])
+      : userOpSignature;
 
     // Step 3: Call backend again with the signature to complete deployment
     const deployResponse = (await httpClient.post(

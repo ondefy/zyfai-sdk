@@ -70,6 +70,22 @@ describe("deploySafeAccount signature envelope", () => {
     expect(posted[1]!.userOpSignature).toBe(OWNER_SIGNATURE);
   });
 
+  it("submits the raw signature when the owner is an EIP-7702 delegated EOA", async () => {
+    const delegated = `0xef0100${"11".repeat(20)}` as Hex;
+    const { posted, httpClient, publicClient, owner } = harness(delegated);
+
+    await deploySafeAccount({
+      owner,
+      safeOwnerAddress: OWNER_EOA,
+      chain: base,
+      publicClient,
+      chainId: base.id,
+      httpClient,
+    });
+
+    expect(posted[1]!.userOpSignature).toBe(OWNER_SIGNATURE);
+  });
+
   it("submits the raw signature when the owner is an EOA", async () => {
     const { posted, httpClient, publicClient, owner } = harness("0x" as Hex);
 
