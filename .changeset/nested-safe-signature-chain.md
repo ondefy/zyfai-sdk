@@ -13,3 +13,7 @@ EIP-712 digest, while OwnableValidator checks that digest through `toEthSignedMe
 
 Do not wrap an EIP-7702 delegated EOA as a Safe contract signature. `eth_getCode` is set for those
 accounts, and they still sign as an EOA.
+
+A later deposit from a Safe whose child is already deployed signs any remaining v1 enable userOp.
+Login can report an active session before that permission is on, and skipping the enable leaves
+withdrawal reverting with `AA23`.
