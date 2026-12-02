@@ -2459,16 +2459,6 @@ export class ZyfaiSDK {
         userAddress as Address,
         chainConfig.publicClient,
       );
-      if (ownerType !== "EOA" && ownerType !== "Safe") {
-        // Either a contract that is not a Safe, or the code read failed. Both
-        // leave the routing undecided, and falling through would send the
-        // transfer down the EOA path.
-        throw new Error(
-          `Could not resolve the account type of ${userAddress} on chain ${chainId}: ` +
-            `it is neither an EOA nor a Safe, or the RPC read failed. No deposit was sent.`,
-        );
-      }
-
       const [isDeployed, currentSafeBalance] = await Promise.all([
         isSafeDeployed(safeAddress, chainConfig.publicClient),
         minRequired !== undefined
