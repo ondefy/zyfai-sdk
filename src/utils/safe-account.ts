@@ -308,7 +308,18 @@ export const deploySafeAccount = async (
     // with AA24. `owner.signMessage` already signed the EIP-191 digest the validator checks, so
     // only the contract-signature envelope is missing.
     const ownerAddress = getAddress(safeOwnerAddress);
-    const ownerCode = await publicClient.getCode({ address: ownerAddress });
+    // An unreachable RPC must not break the EOA deploy path, which needs no envelope. A contract
+    // owner then reaches the bundler unwrapped and fails with AA24, exactly as before this check.
+    const ownerCode = await publicClient
+      .getCode({ address: ownerAddress })
+      .catch((error: unknown) => {
+        console.warn(
+          `[ZyfaiSDK] Could not read code at owner ${ownerAddress}: ` +
+            `${(error as Error).message}. Submitting the owner signature unwrapped; ` +
+            "a contract owner will be rejected with AA24.",
+        );
+        return undefined;
+      });
     const signatureToSubmit =
       ownerCode && ownerCode !== "0x"
         ? buildSafeSignatureBytes([

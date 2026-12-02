@@ -50,6 +50,26 @@ describe("deploySafeAccount signature envelope", () => {
     );
   });
 
+  it("still deploys when the owner code read fails", async () => {
+    const { posted, httpClient, owner } = harness("0x" as Hex);
+    const publicClient = {
+      getCode: async () => {
+        throw new Error("RPC timeout");
+      },
+    } as unknown as PublicClient;
+
+    await deploySafeAccount({
+      owner,
+      safeOwnerAddress: OWNER_EOA,
+      chain: base,
+      publicClient,
+      chainId: base.id,
+      httpClient,
+    });
+
+    expect(posted[1]!.userOpSignature).toBe(OWNER_SIGNATURE);
+  });
+
   it("submits the raw signature when the owner is an EOA", async () => {
     const { posted, httpClient, publicClient, owner } = harness("0x" as Hex);
 
