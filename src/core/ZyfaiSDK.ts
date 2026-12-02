@@ -200,6 +200,13 @@ import {
   type SigningParams,
 } from "../utils/safe-account";
 import {
+  NESTED_SAFE_RESUME_WINDOW_MS,
+  assertParentSafeDeployedOnChain,
+  findSafeTransferByHash,
+  findSafeTransferProposal,
+  waitForSafeTransferExecution,
+} from "../utils/nested-safe-deposit";
+import {
   toInternalStrategy,
   toDataStrategy,
   convertStrategyToPublic,
@@ -273,7 +280,12 @@ class AgentDepositIntentTimeoutError extends Error {
  * @remarks
  * The connected wallet from {@link ZyfaiSDK.connectAccount} is used for **signing only**
  * (SIWE, on-chain transfers). Pass the user's **EOA** as `userAddress` on execution
- * methods; the backend resolves the assigned Safe.
+ * methods for pool onboarding; the backend resolves the assigned Safe.
+ *
+ * **Nested Safe owners:** connect the parent Safe (WalletConnect or Safe App) and pass
+ * that Safe address as `userAddress`. {@link ZyfaiSDK.sendDeposit} deploys the child
+ * Zyfai Safe, enables the session, and transfers collateral from the parent on chains
+ * where the parent has code.
  *
  * First-time onboarding uses predeployed Safes: {@link ZyfaiSDK.sendDeposit} handles
  * session and deploy-on-first-deposit without {@link ZyfaiSDK.deploySafe} or
@@ -424,15 +436,26 @@ export class ZyfaiSDK {
     return loginResponse;
   }
 
-  /**
-   * Warn that a legacy method is deprecated in favor of sendDeposit.
-   * Predeployed wallets no longer require deploySafe / createSessionKey.
-   */
+  /** Warn that a deprecated compatibility method was called. */
   private warnDeprecatedOnboardingMethod(methodName: string): void {
     console.warn(
       `[ZyfaiSDK] ${methodName}() is deprecated for partner integrations. ` +
         `Prefer sendDeposit() — predeployed Safes and session keys are handled ` +
         `automatically on first deposit.`,
+    );
+  }
+
+  /**
+   * Warn only a pool wallet, which sendDeposit onboards on its own. A contract
+   * owner is never predeployed and reaches these methods through sendDeposit,
+   * so warning unconditionally tells that caller to use what it just called.
+   * Call after authentication, once `isPredeployed` is resolved.
+   */
+  private warnPredeployedOnboardingMethod(methodName: string): void {
+    if (!this.isPredeployed) return;
+    console.warn(
+      `[ZyfaiSDK] ${methodName}() is not needed for a predeployed wallet — ` +
+        `sendDeposit() deploys the Safe and enables the agent session on first deposit.`,
     );
   }
 
@@ -1216,6 +1239,56 @@ export class ZyfaiSDK {
    * from the user record before allowing a transfer to an undeployed pool Safe.
    * @private
    */
+  /**
+   * Deploy the child Zyfai Safe and session for a nested (contract) owner.
+   * @private
+   */
+  private async ensureNestedOwnerReadyForDeposit(
+    userAddress: string,
+    chainId: SupportedChainId,
+    strategy?: Strategy,
+  ): Promise<void> {
+    if (this.isPredeployed) return;
+
+    const chainConfig = getChainConfig(chainId, this.rpcUrls);
+    const ownerType = await getAccountType(
+      userAddress as Address,
+      chainConfig.publicClient,
+    );
+    if (ownerType !== "Safe") return;
+
+    await assertParentSafeDeployedOnChain(
+      userAddress as Address,
+      chainConfig.publicClient,
+      chainId,
+    );
+
+    const childAddress = await this.getSafeAddressFor(userAddress, chainId);
+    if (!childAddress) {
+      throw new Error("Child smart wallet address is not available");
+    }
+
+    const childDeployed = await isSafeDeployed(
+      childAddress,
+      chainConfig.publicClient,
+    );
+    if (!childDeployed) {
+      await this.deploySafe(userAddress, chainId, strategy, true);
+      return;
+    }
+
+    if (!this.hasActiveSessionKey) {
+      try {
+        await this.createSessionKey(userAddress, chainId);
+      } catch (sessionError) {
+        console.warn(
+          "Failed to create session key for nested owner:",
+          (sessionError as Error).message,
+        );
+      }
+    }
+  }
+
   private async hydrateSessionWallet(): Promise<void> {
     if (this.predeployedResolved || !this.sessionEoa) return;
     const me = await this.httpClient.get<{
@@ -1329,9 +1402,10 @@ export class ZyfaiSDK {
   /**
    * Deploy Safe Smart Wallet for a user
    *
-   * @deprecated Prefer {@link ZyfaiSDK.sendDeposit}. Predeployed Safes and session keys are
-   * managed automatically on first deposit. This method remains available for
-   * legacy flows.
+   * Not needed for a predeployed (pool) wallet: {@link ZyfaiSDK.sendDeposit} deploys the Safe and
+   * enables the agent session on first deposit. Required for an owner that is not predeployed —
+   * a contract owner such as a nested Safe, or a legacy self-deployed wallet — where `sendDeposit`
+   * calls this method internally.
    *
    * @see {@link ZyfaiSDK.sendDeposit}
    *
@@ -1345,11 +1419,11 @@ export class ZyfaiSDK {
    *
    * @example
    * ```typescript
-   * // Preferred: sendDeposit handles predeployed wallet onboarding
+   * // Preferred: sendDeposit handles onboarding for every owner type
    * const sent = await sdk.sendDeposit(userAddress, 8453, amount, "USDC");
    * await sdk.waitForDepositCredit(sent.registration.id, 8453);
    *
-   * // Legacy: deploy with default conservative strategy
+   * // Explicit: deploy with default conservative strategy
    * await sdk.deploySafe(userAddress, 8453);
    * ```
    */
@@ -1359,7 +1433,6 @@ export class ZyfaiSDK {
     strategy?: Strategy,
     createSessionKey?: boolean,
   ): Promise<DeploySafeResponse> {
-    this.warnDeprecatedOnboardingMethod("deploySafe");
     try {
       // Validate inputs
       if (!userAddress) {
@@ -1372,6 +1445,7 @@ export class ZyfaiSDK {
 
       // Ensure user is authenticated (required for safe-deploy endpoint)
       await this.authenticateUser();
+      this.warnPredeployedOnboardingMethod("deploySafe");
 
       // Predeployed (pool) wallets are already deployed with the agent session
       // enabled by the pool. Never derive an address or send a deploy tx for
@@ -1514,10 +1588,7 @@ export class ZyfaiSDK {
       };
     } catch (error) {
       console.error("Safe deployment failed:", error);
-      throw new Error(
-        `Safe deployment failed: ${(error as Error).message}. ` +
-          `deploySafe() is deprecated — prefer sendDeposit() for predeployed wallet onboarding.`,
-      );
+      throw new Error(`Safe deployment failed: ${(error as Error).message}`);
     }
   }
 
@@ -1525,9 +1596,10 @@ export class ZyfaiSDK {
    * Create session key with auto-fetched configuration from Zyfai API
    * This is the simplified method that automatically fetches session configuration
    *
-   * @deprecated Prefer {@link ZyfaiSDK.sendDeposit}. Predeployed wallets already have the
-   * agent session enabled; session activation is handled after first deposit.
-   * This method remains available for legacy flows.
+   * Not needed for a predeployed (pool) wallet: its agent session is already enabled on-chain and
+   * {@link ZyfaiSDK.sendDeposit} records it after the first deposit. Required for an owner that is
+   * not predeployed — a contract owner such as a nested Safe, or a legacy self-deployed wallet —
+   * where `sendDeposit` calls this method internally.
    *
    * @see {@link ZyfaiSDK.sendDeposit}
    *
@@ -1539,11 +1611,11 @@ export class ZyfaiSDK {
    *
    * @example
    * ```typescript
-   * // Preferred: sendDeposit handles session onboarding for predeployed wallets
+   * // Preferred: sendDeposit handles session onboarding for every owner type
    * const sent = await sdk.sendDeposit(userAddress, 8453, amount, "USDC");
    * await sdk.waitForDepositCredit(sent.registration.id, 8453);
    *
-   * // Legacy:
+   * // Explicit:
    * const result = await sdk.createSessionKey(userAddress, 8453);
    * ```
    */
@@ -1551,11 +1623,11 @@ export class ZyfaiSDK {
     userAddress: string,
     chainId: SupportedChainId,
   ): Promise<SessionKeyResponse> {
-    this.warnDeprecatedOnboardingMethod("createSessionKey");
     try {
       // Authenticate to ensure user exists and JWT token is available
       // This also stores the userId and hasActiveSessionKey from the login response
       await this.authenticateUser();
+      this.warnPredeployedOnboardingMethod("createSessionKey");
 
       // Get userId from authentication (stored during login)
       if (!this.authenticatedUserId) {
@@ -1629,6 +1701,13 @@ export class ZyfaiSDK {
         chainConfig.publicClient,
       );
 
+      if (accountType === "Safe") {
+        await this.assertOwnerSafeOnSessionChains(
+          userAddress as Address,
+          sessions,
+        );
+      }
+
       const signingParams: SigningParams = {
         permitGenericPolicy,
         ignoreSecurityAttestations: accountType === "Safe",
@@ -1665,8 +1744,7 @@ export class ZyfaiSDK {
       };
     } catch (error) {
       throw new Error(
-        `Failed to create session key: ${(error as Error).message}. ` +
-          `createSessionKey() is deprecated — prefer sendDeposit() for predeployed wallet onboarding.`,
+        `Failed to create session key: ${(error as Error).message}`,
       );
     }
   }
@@ -1675,6 +1753,44 @@ export class ZyfaiSDK {
    * Internal method to sign session key
    * @private
    */
+  /**
+   * A nested Safe owner signs one MultiChainSession covering every chain in the
+   * session configuration, and the child validates that signature against the
+   * owner through ERC-1271 on each of them. A chain where the owner has no code
+   * would accept the signature nowhere, so refuse rather than sign it.
+   *
+   * The session list is not filtered here: the execution API rebuilds the digest
+   * from its own configuration, so dropping a chain client-side would change the
+   * hash and the signature would be rejected everywhere.
+   * @private
+   */
+  private async assertOwnerSafeOnSessionChains(
+    ownerAddress: Address,
+    sessions: Session[],
+  ): Promise<void> {
+    const chainIds = [
+      ...new Set(sessions.map((session) => Number(session.chainId))),
+    ].filter(isSupportedChain);
+
+    const missing: number[] = [];
+    await Promise.all(
+      chainIds.map(async (id) => {
+        const { publicClient } = getChainConfig(id, this.rpcUrls);
+        const code = await publicClient.getCode({ address: ownerAddress });
+        if (!code || code === "0x") missing.push(id);
+      }),
+    );
+
+    if (missing.length > 0) {
+      throw new Error(
+        `Owner Safe ${ownerAddress} has no code on chain(s) ${missing
+          .sort((a, b) => a - b)
+          .join(", ")} covered by the session configuration. ` +
+          `Deploy the Safe there, or restrict the user's chains, before signing the session.`,
+      );
+    }
+  }
+
   private async signSessionKey(
     userAddress: string,
     chainId: SupportedChainId,
@@ -1697,17 +1813,13 @@ export class ZyfaiSDK {
 
       const walletClient = this.getWalletClient();
       const chainConfig = getChainConfig(chainId, this.rpcUrls);
-
-      // Check if the user address is a Safe
-      const accountType = await getAccountType(
-        userAddress as Address,
-        chainConfig.publicClient,
+      await this.hydrateSessionWallet();
+      const childSafeAddress = await this.getSafeAddressFor(
+        userAddress,
+        chainId,
       );
-
-      if (accountType !== "EOA") {
-        throw new Error(
-          `Invalid account type for ${userAddress}. Must be an EOA.`,
-        );
+      if (!childSafeAddress) {
+        throw new Error("Child smart wallet address is not available");
       }
 
       // Get unique chain IDs from sessions and create public clients for each
@@ -1723,6 +1835,7 @@ export class ZyfaiSDK {
         {
           owner: walletClient,
           safeOwnerAddress: userAddress as Address,
+          childSafeAddress: childSafeAddress as Address,
           chain: chainConfig.chain,
           publicClient: chainConfig.publicClient,
         },
@@ -2351,6 +2464,20 @@ export class ZyfaiSDK {
 
       const amountBigInt = BigInt(amount);
 
+      const ownerType = await getAccountType(
+        userAddress as Address,
+        chainConfig.publicClient,
+      );
+      if (ownerType !== "EOA" && ownerType !== "Safe") {
+        // Either a contract that is not a Safe, or the code read failed. Both
+        // leave the routing undecided, and falling through would send the
+        // transfer down the EOA path.
+        throw new Error(
+          `Could not resolve the account type of ${userAddress} on chain ${chainId}: ` +
+            `it is neither an EOA nor a Safe, or the RPC read failed. No deposit was sent.`,
+        );
+      }
+
       const [isDeployed, currentSafeBalance] = await Promise.all([
         isSafeDeployed(safeAddress, chainConfig.publicClient),
         minRequired !== undefined
@@ -2365,13 +2492,18 @@ export class ZyfaiSDK {
       ]).then(([deployed, balance]) => [deployed, balance] as const);
 
       if (!isDeployed) {
-        // Predeployed (pool) wallets are only deployed on the chains they've been onboarded to;
-        // others are counterfactual. The ERC20 transfer below lands on the counterfactual address
-        // even before it has code, and the backend deploys + hands over the chain when we log the
-        // deposit (report-deposit deploys-on-first-deposit) — so we no longer force a separate
-        // deployOnChains round-trip here. Legacy wallets can't be used counterfactually (they need
-        // their own userOp-signed deploySafe), so keep failing for them.
-        if (!(this.isPredeployed && this.isConnectedUser(userAddress))) {
+        if (ownerType === "Safe" && !this.isPredeployed) {
+          await assertParentSafeDeployedOnChain(
+            userAddress as Address,
+            chainConfig.publicClient,
+            chainId,
+          );
+          await this.ensureNestedOwnerReadyForDeposit(
+            userAddress,
+            chainId,
+            strategy,
+          );
+        } else if (!(this.isPredeployed && this.isConnectedUser(userAddress))) {
           throw new Error(
             `Safe not available for ${userAddress} on chain ${chainId}.`,
           );
@@ -2406,6 +2538,19 @@ export class ZyfaiSDK {
         }
       }
 
+      if (ownerType === "Safe" && isDeployed) {
+        await assertParentSafeDeployedOnChain(
+          userAddress as Address,
+          chainConfig.publicClient,
+          chainId,
+        );
+        await this.ensureNestedOwnerReadyForDeposit(
+          userAddress,
+          chainId,
+          strategy,
+        );
+      }
+
       if (allowPermit && this.isPredeployed && this.isConnectedUser(userAddress)) {
         const sponsored = await this.sendFirstPermitDeposit({
           owner: getAddress(userAddress),
@@ -2417,6 +2562,67 @@ export class ZyfaiSDK {
         if (sponsored) return sponsored;
       }
 
+      if (ownerType === "Safe") {
+        // A call that timed out waiting for co-signers is resumed by calling again.
+        // Adopt the transfer already proposed instead of proposing a second one.
+        const since = new Date(Date.now() - NESTED_SAFE_RESUME_WINDOW_MS);
+        const inFlight = await findSafeTransferProposal({
+          parentSafe: userAddress as Address,
+          childSafe: safeAddress,
+          chainId,
+          tokenAddress: token as Address,
+          amount: amountBigInt,
+          since,
+        });
+
+        let safeTxHash = inFlight?.safeTxHash;
+        if (!inFlight) {
+          const proposed = await walletClient.writeContract({
+            address: token as Address,
+            abi: erc20TransferWriteAbi(assetSymbol),
+            functionName: "transfer",
+            args: [safeAddress, amountBigInt],
+            chain: chainConfig.chain,
+            account: walletClient.account!,
+          });
+          // A Safe wallet returns the safeTxHash of the proposal, not an on-chain
+          // hash. Polling on it is exact; when the service does not know it the
+          // wait falls back to scanning this Safe's transactions.
+          safeTxHash = (
+            await findSafeTransferByHash({ chainId, safeTxHash: proposed })
+          )?.safeTxHash;
+        }
+
+        const executedHash =
+          inFlight?.isExecuted && inFlight.transactionHash
+            ? inFlight.transactionHash
+            : await waitForSafeTransferExecution({
+                parentSafe: userAddress as Address,
+                childSafe: safeAddress,
+                chainId,
+                tokenAddress: token as Address,
+                amount: amountBigInt,
+                safeTxHash,
+                since,
+              });
+
+        const registration = await this.registerDeposit(
+          chainId,
+          executedHash,
+          amount,
+          token,
+        );
+
+        return {
+          success: true,
+          txHash: executedHash,
+          smartWallet: safeAddress,
+          amount: amountBigInt.toString(),
+          route: "direct",
+          registration,
+        };
+      }
+
       const txHash = await walletClient.writeContract({
         address: token as Address,
         abi: erc20TransferWriteAbi(assetSymbol),
@@ -2426,7 +2632,6 @@ export class ZyfaiSDK {
         account: walletClient.account!,
       });
 
-      // Wait for transaction confirmation
       const receipt = await chainConfig.publicClient.waitForTransactionReceipt({
         hash: txHash,
       });
