@@ -285,15 +285,39 @@ const provider = await connector.getProvider();
 await sdk.connectAccount(provider); // Uses provider's current chain
 ```
 
-**Nested Safe owners (multisig treasury):** connect the parent Safe through WalletConnect or the Safe
-provider, then pass the **parent Safe address** (not an owner EOA) as `userAddress` on
-`sendDeposit`. Use a `chainId` where that Safe is deployed (for example Ethereum `1` when the
-treasury only exists on mainnet). The SDK deploys a child Zyfai Safe owned by the parent,
-enables the agent session with EIP-712 `MultiChainSession` signing, and proposes an ERC-20
-`transfer` from the parent. Co-signers must execute the Safe transaction; the SDK polls Safe
-Transaction Service and registers the on-chain hash when execution completes. Threshold
-signing is handled by the connected Safe provider, not by a single owner private key in the
-SDK.
+**Nested Safe owners (multisig treasury):** connect the parent Safe, then pass the **parent Safe
+address** (not an owner EOA) as `userAddress` on `sendDeposit`. Use a `chainId` where that Safe
+is deployed (for example Ethereum `1` when the treasury only exists on mainnet). The SDK deploys
+a child Zyfai Safe owned by the parent, enables the agent session with EIP-712
+`MultiChainSession` signing, and proposes an ERC-20 `transfer` from the parent. The SDK polls
+Safe Transaction Service and registers the on-chain hash when execution completes.
+
+A threshold above 1 connects through WalletConnect or the Safe App, which collects the other
+signatures. A threshold-1 Safe can connect from a script:
+
+```typescript
+import { createSafeOwnerProvider, ZyfaiSDK } from "@zyfai/sdk";
+import { createWalletClient, custom } from "viem";
+import { base } from "viem/chains";
+
+// `owner` is the wallet the user already connected. A private key is not required.
+const owner = createWalletClient({
+  chain: base,
+  transport: custom(window.ethereum),
+});
+const provider = await createSafeOwnerProvider({
+  safeAddress: "0xParentSafe",
+  owner,
+  chain: base,
+});
+const sdk = new ZyfaiSDK({ apiKey: process.env.ZYFAI_API_KEY! });
+const parent = await sdk.connectAccount(provider, 8453);
+await sdk.sendDeposit(parent, 8453, "100000", "USDC");
+```
+
+A 2-of-4 Safe does not use `createSafeOwnerProvider`. Connect that Safe with WalletConnect or
+the Safe App, pass the Safe address to `sendDeposit`, and the other owners confirm in the Safe
+UI. `sendDeposit` waits for that execution.
 
 ##### `disconnectAccount(): Promise<void>`
 
