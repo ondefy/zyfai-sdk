@@ -331,6 +331,7 @@ export async function createSafeOwnerProvider(
 type ResolvedOwner = {
   address: Address;
   signHash: (hash: Hex) => Promise<Hex>;
+  signTypedData: (params: readonly unknown[] | undefined) => Promise<Hex>;
   sendTransaction: (tx: {
     to: Address;
     data: Hex;
@@ -342,23 +343,7 @@ async function resolveOwnerWallet(
   owner: SafeOwnerWallet,
   chain: Chain,
 ): Promise<ResolvedOwner> {
-  if (isWalletClient(owner)) {
-    const address = await walletClientAddress(owner);
-    return {
-      address,
-      signHash: (hash) =>
-        signOwnerHash(looseRequest(owner.request), owner.account, address, hash),
-      sendTransaction: (tx) =>
-        owner.sendTransaction({
-          account: owner.account ?? address,
-          chain: owner.chain ?? chain,
-          to: tx.to,
-          data: tx.data,
-          value: tx.value,
-        }),
-    };
-  }
-
+  // LocalAccount from privateKeyToAccount has signMessage; resolve it before WalletClient.
   if (isHashSigner(owner)) {
     const address = getAddress(owner.address);
     const wallet = createWalletClient({
@@ -369,10 +354,39 @@ async function resolveOwnerWallet(
     return {
       address,
       signHash: (hash) => owner.sign({ hash }),
+      signTypedData: (params) => signAccountTypedData(owner, params),
       sendTransaction: (tx) =>
         wallet.sendTransaction({
           account: owner,
           chain,
+          to: tx.to,
+          data: tx.data,
+          value: tx.value,
+        }),
+    };
+  }
+
+  if (isWalletClient(owner)) {
+    const address = await walletClientAddress(owner);
+    return {
+      address,
+      signHash: (hash) =>
+        signOwnerHash(looseRequest(owner.request), owner.account, address, hash),
+      signTypedData: (params) => {
+        const { domain, types, primaryType, message } =
+          parseTypedDataPayload(params);
+        return owner.signTypedData({
+          account: owner.account ?? address,
+          domain,
+          types,
+          primaryType,
+          message,
+        });
+      },
+      sendTransaction: (tx) =>
+        owner.sendTransaction({
+          account: owner.account ?? address,
+          chain: owner.chain ?? chain,
           to: tx.to,
           data: tx.data,
           value: tx.value,
@@ -386,6 +400,17 @@ async function resolveOwnerWallet(
       address,
       signHash: (hash) =>
         signOwnerHash(looseRequest(owner.request), undefined, address, hash),
+      signTypedData: async (params) => {
+        const { requestPayload } = parseTypedDataPayload(params);
+        const signature = await owner.request({
+          method: "eth_signTypedData_v4",
+          params: [address, JSON.stringify(requestPayload)],
+        });
+        if (typeof signature !== "string" || !signature.startsWith("0x")) {
+          throw new Error("Owner wallet did not return a typed-data signature");
+        }
+        return signature as Hex;
+      },
       sendTransaction: async (tx) => {
         const hash = await owner.request({
           method: "eth_sendTransaction",
@@ -415,8 +440,9 @@ function isWalletClient(owner: SafeOwnerWallet): owner is WalletClient {
   return (
     typeof owner === "object" &&
     owner !== null &&
-    "signMessage" in owner &&
-    typeof owner.signMessage === "function"
+    "transport" in owner &&
+    "sendTransaction" in owner &&
+    typeof owner.sendTransaction === "function"
   );
 }
 
@@ -432,7 +458,7 @@ function isHashSigner(
     "address" in owner &&
     "sign" in owner &&
     typeof owner.sign === "function" &&
-    !isWalletClient(owner)
+    !("transport" in owner)
   );
 }
 
@@ -442,7 +468,8 @@ function isEip1193(owner: SafeOwnerWallet): owner is SafeOwnerEip1193 {
     owner !== null &&
     "request" in owner &&
     typeof owner.request === "function" &&
-    !isWalletClient(owner)
+    !("transport" in owner) &&
+    !isHashSigner(owner)
   );
 }
 
@@ -515,7 +542,22 @@ function personalSignDigest(params: readonly unknown[] | undefined): Hex {
   return hashMessage({ raw: hex });
 }
 
-function typedDataDigest(params: readonly unknown[] | undefined): Hex {
+type TypedDataPayload = {
+  domain: Record<string, unknown>;
+  types: Eip712Types;
+  primaryType: string;
+  message: Record<string, unknown>;
+  requestPayload: {
+    domain?: Record<string, unknown>;
+    types: Eip712Types;
+    primaryType: string;
+    message: Record<string, unknown>;
+  };
+};
+
+function parseTypedDataPayload(
+  params: readonly unknown[] | undefined,
+): TypedDataPayload {
   const [first, second] = params ?? [];
   const payload = typeof first === "string" && isAddress(first) ? second : first;
   const parsed =
@@ -538,15 +580,38 @@ function typedDataDigest(params: readonly unknown[] | undefined): Hex {
   if (typeof domain.chainId === "string") {
     domain.chainId = BigInt(domain.chainId);
   }
-  return hashTypedData({
+  const message = coerceEip712Value(
+    parsed.primaryType,
+    parsed.message,
+    types,
+  ) as Record<string, unknown>;
+  return {
     domain,
     types,
     primaryType: parsed.primaryType,
-    message: coerceEip712Value(
-      parsed.primaryType,
-      parsed.message,
-      types,
-    ) as Record<string, unknown>,
+    message,
+    requestPayload: parsed,
+  };
+}
+
+function typedDataDigest(params: readonly unknown[] | undefined): Hex {
+  const { domain, types, primaryType, message } = parseTypedDataPayload(params);
+  return hashTypedData({ domain, types, primaryType, message });
+}
+
+async function signAccountTypedData(
+  account: Account,
+  params: readonly unknown[] | undefined,
+): Promise<Hex> {
+  const { domain, types, primaryType, message } = parseTypedDataPayload(params);
+  if (!account.signTypedData) {
+    throw new Error("Owner account cannot sign typed data");
+  }
+  return account.signTypedData({
+    domain,
+    types,
+    primaryType,
+    message,
   });
 }
 

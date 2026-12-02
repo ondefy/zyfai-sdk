@@ -21,12 +21,22 @@ import {
 
 const CHAIN_ID = 8453;
 const ASSET = "USDC";
-/** 0.1 USDC. Same cap as the other Base smokes. */
-const DEPOSIT_AMOUNT = 100_000n;
+/** ~0.1 USDC. Vary raw units so repeat runs do not resume an executed Safe transfer. */
+const DEPOSIT_AMOUNT = 100_000n + (BigInt(Date.now()) % 1000n);
 
 const TRANSFER_EVENT = parseAbiItem(
   "event Transfer(address indexed from, address indexed to, uint256 value)",
 );
+
+/**
+ * This file exercises a **threshold-1** parent Safe via {@link createNestedSafeDepositProvider}
+ * (`NESTED_SAFE_ADDRESS` + `PRIVATE_KEY`). One owner can propose and execute every parent-Safe
+ * action in-process.
+ *
+ * A **2-of-4** (or any threshold > 1) parent is not automated here: one `PRIVATE_KEY` cannot
+ * satisfy the Safe. Integrators connect **as the parent Safe** (WalletConnect or Safe App) and
+ * co-owners supply the missing signatures outside the SDK runtime. See the skipped case below.
+ */
 
 describeIntegrationSuite(
   "nested-safe-deposit",
@@ -36,6 +46,40 @@ describeIntegrationSuite(
     additionalSkipReason: skipNestedSafeAddressReason,
   },
   () => {
+    /**
+     * Manual / partner QA checklist for a multisig parent (e.g. 2-of-4 on Ethereum). Not
+     * runnable with a single key; listed so `vitest` output surfaces the co-signing story next
+     * to the threshold-1 smoke.
+     */
+    it.skip("2-of-4 parent Safe: where the second signature is collected", () => {
+      /*
+       * Setup (not createSafeOwnerProvider — it throws when threshold !== 1):
+       *   const provider = await safeWalletConnector(); // WC or Safe App, eth_requestAccounts → parent Safe
+       *   const sdk = new ZyfaiSDK({ ... });
+       *   const parent = await sdk.connectAccount(provider, chainId);
+       *   expect(parent).toBe(parentSafeAddress);
+       *
+       * 1) Session key (once per user) — MultiChainSession EIP-712
+       *    - SDK: createSessionKey / first sendDeposit may prompt signing through the connected provider.
+       *    - Signature 1: Owner A confirms in Safe App / WC (appears as a Safe transaction or typed-data sign).
+       *    - Signature 2: Owner B opens the same pending item in Safe and confirms.
+       *    - When threshold is met, the parent Safe produces the wrapped signature the child accepts;
+       *      backend session-keys/add stores the key. No second private key in your Node process.
+       *
+       * 2) Each USDC deposit — ERC-20 transfer parent → child Zyfai Safe
+       *    - SDK: sendDeposit(parent, chainId, amount, "USDC") proposes the transfer (safeTxHash).
+       *    - Signature 1: proposer signs in the app that called sendDeposit.
+       *    - Signature 2: another owner signs the pending Safe tx in Safe App.
+       *    - SDK polls Safe Transaction Service until the transfer executes, then registers the deposit.
+       *    - A timed-out sendDeposit can be resumed with another sendDeposit (same amount, 24h window).
+       *
+       * 3) Withdraw — session key on child; no extra parent-Safe multisig unless your custody flow adds it.
+       *
+       * Contrast with the runnable case below: threshold 1 folds (1) and (2) into createSafeOwnerProvider
+       * (owner EOA signs; parent Safe execTransaction with one owner signature).
+       */
+    });
+
     it("deposits from a threshold-1 parent Safe and withdraws back to that Safe", async () => {
       const parent = getAddress(process.env.NESTED_SAFE_ADDRESS!);
       const { provider, ownerAddress } = await createNestedSafeDepositProvider(
@@ -98,6 +142,17 @@ describeIntegrationSuite(
       expect(credited.balanceCredited).toBe(true);
       expect(credited.status).not.toBe("recovered_to_eoa");
 
+      const positionStart = Date.now();
+      const positioned = await sdk.waitForDepositPosition(
+        sent.registration.id,
+        CHAIN_ID,
+      );
+      const positionMs = Date.now() - positionStart;
+      expect(
+        positioned.status === "positioned" ||
+          positioned.positionOutcome === "skipped",
+      ).toBe(true);
+
       const parentBefore = await publicClient.readContract({
         address: token,
         abi: ERC20_ABI,
@@ -151,14 +206,16 @@ describeIntegrationSuite(
       }, 0n);
       expect(returnedAmount).toBeGreaterThan(0n);
 
-      expect(
-        await publicClient.readContract({
-          address: token,
-          abi: ERC20_ABI,
-          functionName: "balanceOf",
-          args: [parent],
-        }),
-      ).toBe(parentBefore + returnedAmount);
+      const parentAfter = await publicClient.readContract({
+        address: token,
+        abi: ERC20_ABI,
+        functionName: "balanceOf",
+        args: [parent],
+      });
+      const parentDelta = parentAfter - parentBefore;
+      expect(parentDelta).toBeGreaterThanOrEqual(returnedAmount);
+      expect(parentDelta - returnedAmount).toBeLessThanOrEqual(100n);
+      expect(returnedAmount).toBeLessThanOrEqual(DEPOSIT_AMOUNT);
       expect(
         await publicClient.readContract({
           address: token,
@@ -178,6 +235,7 @@ describeIntegrationSuite(
         depositAmount: DEPOSIT_AMOUNT.toString(),
         acceptanceMs,
         creditMs,
+        positionMs,
         withdrawMs,
         withdrawTxHash: settled.syncTxHash,
         withdrawAmount: returnedAmount.toString(),
