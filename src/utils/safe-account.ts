@@ -32,10 +32,14 @@ import {
 import type { SupportedChainId } from "../config/chains";
 import { ENDPOINTS } from "../config/endpoints";
 import { OWNABLE_VALIDATOR_ABI } from "../config/abis";
-import { OWNABLE_VALIDATOR } from "../config/modules";
+import {
+  OWNABLE_VALIDATOR,
+  OWNABLE_VALIDATOR_DEPLOYMENTS,
+} from "../config/modules";
 import type { InternalStrategy } from "./strategy";
 import {
   buildMultiChainSessionTypedData,
+  buildSafeSignatureBytes,
   signMultiChainSessionTypedData,
   wrapNestedSafeOwnerSignature,
 } from "./safe-signature";
@@ -255,7 +259,14 @@ export const deploySafeAccount = async (
   config: DeploySafeAccountConfig
 ): Promise<SafeDeploymentResult> => {
   try {
-    const { owner, httpClient, chainId, strategy = "safe_strategy" } = config;
+    const {
+      owner,
+      httpClient,
+      chainId,
+      publicClient,
+      safeOwnerAddress,
+      strategy = "safe_strategy",
+    } = config;
 
     if (!owner || !owner.account) {
       throw new Error(
@@ -291,10 +302,28 @@ export const deploySafeAccount = async (
       message: { raw: userOpHashToSign },
     });
 
+    // The execution API registers `safeOwnerAddress` as the OwnableValidator owner. When that
+    // owner is a contract, `CheckSignatures.recoverNSignatures` only reaches it through the Safe
+    // `v == 0` sentinel; a bare 65-byte signature is ecrecovered to an EOA and the userOp fails
+    // with AA24. `owner.signMessage` already signed the EIP-191 digest the validator checks, so
+    // only the contract-signature envelope is missing.
+    const ownerAddress = getAddress(safeOwnerAddress);
+    const ownerCode = await publicClient.getCode({ address: ownerAddress });
+    const signatureToSubmit =
+      ownerCode && ownerCode !== "0x"
+        ? buildSafeSignatureBytes([
+            {
+              signer: ownerAddress,
+              data: userOpSignature,
+              isContractSignature: true,
+            },
+          ])
+        : userOpSignature;
+
     // Step 3: Call backend again with the signature to complete deployment
     const deployResponse = (await httpClient.post(
       `${ENDPOINTS.SAFE_DEPLOY}?chainId=${chainId}`,
-      { userOpSignature, strategy }
+      { userOpSignature: signatureToSubmit, strategy }
     )) as {
       success: boolean;
       safeAddress?: Address;
@@ -411,6 +440,42 @@ export const signSessionKey = async (
   };
 };
 
+const IS_MODULE_INSTALLED_ABI = [
+  {
+    type: "function",
+    name: "isModuleInstalled",
+    stateMutability: "view",
+    inputs: [
+      { name: "moduleTypeId", type: "uint256" },
+      { name: "module", type: "address" },
+      { name: "additionalContext", type: "bytes" },
+    ],
+    outputs: [{ type: "bool" }],
+  },
+] as const;
+
+/** Find which OwnableValidator deployment the child Safe routes owner signatures to. */
+async function resolveOwnerValidator(
+  publicClient: PublicClient,
+  childSafeAddress: Address,
+): Promise<Address> {
+  for (const candidate of OWNABLE_VALIDATOR_DEPLOYMENTS) {
+    const installed = await publicClient
+      .readContract({
+        address: childSafeAddress,
+        abi: IS_MODULE_INSTALLED_ABI,
+        functionName: "isModuleInstalled",
+        args: [1n, candidate, "0x"],
+      })
+      .catch(() => false);
+    if (installed) return candidate;
+  }
+  throw new Error(
+    `No known OwnableValidator is installed on Safe ${childSafeAddress}. ` +
+      "A nested Safe owner signature cannot be routed to a validator.",
+  );
+}
+
 async function signNestedOwnerSessionKey(
   config: SafeAccountWriteConfig,
   sessions: Session[],
@@ -454,18 +519,20 @@ async function signNestedOwnerSessionKey(
     permitGenericPolicy,
   });
 
-  const sessionValidator = sessions[0]?.sessionValidator as Address | undefined;
-  if (!sessionValidator) {
-    throw new Error(
-      "Session configuration has no sessionValidator. The nested Safe signature cannot be routed to a validator.",
-    );
-  }
+  // `session.sessionValidator` validates the session key itself, not the parent Safe. The child
+  // Safe routes `isValidSignature` to the validator named in the first 20 bytes, so this must be
+  // the OwnableValidator that holds the parent Safe as owner — the one the execution API installed
+  // at deployment. Both known deployments are in use, so resolve the installed one.
+  const ownerValidator = await resolveOwnerValidator(
+    publicClient,
+    childSafeAddress,
+  );
 
   const rawSignature = await signMultiChainSessionTypedData(owner, typedData);
   const signature = wrapNestedSafeOwnerSignature(
     safeOwnerAddress,
     rawSignature,
-    sessionValidator,
+    ownerValidator,
   );
 
   return {

@@ -1,0 +1,67 @@
+import { describe, expect, it } from "vitest";
+import { base } from "viem/chains";
+import type { Address, Hex, PublicClient, WalletClient } from "viem";
+import { deploySafeAccount } from "./safe-account";
+
+const PARENT_SAFE = "0x42f686C6F8E1827b578f27e4b7b279D1E0FbB3bB" as Address;
+const OWNER_EOA = "0xa8Cbc8243E4E3162A810f54D9F7E98A4D5c4f0b1" as Address;
+const USER_OP_HASH = `0x${"11".repeat(32)}` as Hex;
+const OWNER_SIGNATURE = `0x${"22".repeat(65)}` as Hex;
+
+function harness(ownerCode: Hex) {
+  const posted: Record<string, unknown>[] = [];
+  const httpClient = {
+    post: async (_url: string, body: Record<string, unknown>) => {
+      posted.push(body);
+      return posted.length === 1
+        ? { success: true, status: "prepared", userOpHashToSign: USER_OP_HASH }
+        : { success: true, status: "deployed", safeAddress: PARENT_SAFE };
+    },
+  };
+  const publicClient = {
+    getCode: async () => ownerCode,
+  } as unknown as PublicClient;
+  const owner = {
+    account: { address: OWNER_EOA },
+    signMessage: async () => OWNER_SIGNATURE,
+  } as unknown as WalletClient;
+  return { posted, httpClient, publicClient, owner };
+}
+
+describe("deploySafeAccount signature envelope", () => {
+  it("wraps the signature as a Safe contract signature when the owner is a contract", async () => {
+    const { posted, httpClient, publicClient, owner } = harness("0x6080" as Hex);
+
+    await deploySafeAccount({
+      owner,
+      safeOwnerAddress: PARENT_SAFE,
+      chain: base,
+      publicClient,
+      chainId: base.id,
+      httpClient,
+    });
+
+    const submitted = (posted[1]!.userOpSignature as Hex).toLowerCase();
+    // r = parent Safe, s = offset 65, v = 0, then the length-prefixed inner signature.
+    expect(submitted).toBe(
+      `0x${PARENT_SAFE.slice(2).toLowerCase().padStart(64, "0")}` +
+        `${(65).toString(16).padStart(64, "0")}00` +
+        `${(65).toString(16).padStart(64, "0")}${OWNER_SIGNATURE.slice(2)}`,
+    );
+  });
+
+  it("submits the raw signature when the owner is an EOA", async () => {
+    const { posted, httpClient, publicClient, owner } = harness("0x" as Hex);
+
+    await deploySafeAccount({
+      owner,
+      safeOwnerAddress: OWNER_EOA,
+      chain: base,
+      publicClient,
+      chainId: base.id,
+      httpClient,
+    });
+
+    expect(posted[1]!.userOpSignature).toBe(OWNER_SIGNATURE);
+  });
+});
