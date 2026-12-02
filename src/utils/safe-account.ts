@@ -48,6 +48,8 @@ export interface SafeAccountReadConfig {
 
 export interface SafeAccountWriteConfig extends SafeAccountReadConfig {
   owner: WalletClient;
+  /** Deployed child Zyfai Safe from the execution API (required for nested owners). */
+  childSafeAddress?: Address;
 }
 
 export interface SafeDeploymentResult {
@@ -417,9 +419,12 @@ async function signNestedOwnerSessionKey(
 ): Promise<{ signature: Hex; sessionNonces: bigint[] }> {
   const { owner, publicClient, safeOwnerAddress } = config;
 
-  const safeAccount = await getSafeAccount(config);
+  const derivedChild = (await getSafeAccount(config)).address;
+  const childSafeAddress = getAddress(
+    config.childSafeAddress ?? derivedChild,
+  );
   const account = getAccount({
-    address: safeAccount.address,
+    address: childSafeAddress,
     type: "safe",
   });
 
@@ -443,7 +448,7 @@ async function signNestedOwnerSessionKey(
   const permitGenericPolicy = signingParams?.permitGenericPolicy ?? true;
 
   const typedData = buildMultiChainSessionTypedData({
-    childSafeAddress: safeAccount.address,
+    childSafeAddress,
     sessions,
     sessionNonces,
     permitGenericPolicy,

@@ -1813,6 +1813,14 @@ export class ZyfaiSDK {
 
       const walletClient = this.getWalletClient();
       const chainConfig = getChainConfig(chainId, this.rpcUrls);
+      await this.hydrateSessionWallet();
+      const childSafeAddress = await this.getSafeAddressFor(
+        userAddress,
+        chainId,
+      );
+      if (!childSafeAddress) {
+        throw new Error("Child smart wallet address is not available");
+      }
 
       // Get unique chain IDs from sessions and create public clients for each
       const sessionChainIds = [
@@ -1827,6 +1835,7 @@ export class ZyfaiSDK {
         {
           owner: walletClient,
           safeOwnerAddress: userAddress as Address,
+          childSafeAddress: childSafeAddress as Address,
           chain: chainConfig.chain,
           publicClient: chainConfig.publicClient,
         },
