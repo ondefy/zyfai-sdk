@@ -295,14 +295,19 @@ const signNestedSafeDeployTypedData = async (
   } as Parameters<WalletClient["signTypedData"]>[0]);
 };
 
+/** The typed-data submit returns once the intent has executed on-chain. */
+const TYPED_DATA_DEPLOY_TIMEOUT_MS = 180_000;
+
 const completeSafeDeploy = async (
   config: DeploySafeAccountConfig,
   strategyBody: Record<string, unknown>,
   body: Record<string, unknown>,
+  requestConfig?: { timeout: number },
 ): Promise<SafeDeploymentResult> => {
   const deployResponse = (await config.httpClient.post(
     `${ENDPOINTS.SAFE_DEPLOY}?chainId=${config.chainId}`,
     { ...body, ...strategyBody },
+    requestConfig,
   )) as {
     success: boolean;
     safeAddress?: Address;
@@ -383,9 +388,12 @@ export const deploySafeAccount = async (
         parentSafe,
         prepareResponse.typedData,
       );
-      return completeSafeDeploy(config, strategyBody, {
-        typedDataSignature,
-      });
+      return completeSafeDeploy(
+        config,
+        strategyBody,
+        { typedDataSignature },
+        { timeout: TYPED_DATA_DEPLOY_TIMEOUT_MS },
+      );
     }
 
     if (!prepareResponse.userOpHashToSign) {
