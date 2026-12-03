@@ -103,6 +103,54 @@ describe("deploySafeAccount signature envelope", () => {
     expect(posted[1]).not.toHaveProperty("strategy");
   });
 
+  it("signs typed-data and returns typedDataSignature when the API requests it", async () => {
+    const posted: Record<string, unknown>[] = [];
+    const configs: unknown[] = [];
+    const child = "0xc9C868cF19d7b59B9889115F5e4dE3C8ac21A6Cf" as Address;
+    const typedSig = `0x${"33".repeat(65)}` as Hex;
+    const httpClient = {
+      post: async (_url: string, body: Record<string, unknown>, config?: unknown) => {
+        posted.push(body);
+        configs.push(config);
+        return posted.length === 1
+          ? {
+              success: false,
+              status: "pending",
+              signingMode: "typed-data",
+              safeAddress: child,
+              typedData: {
+                domain: { name: "Rhinestone", version: "1", chainId: 8453 },
+                types: { Test: [{ name: "x", type: "uint256" }] },
+                primaryType: "Test",
+                message: { x: 1 },
+              },
+            }
+          : { success: true, status: "deployed", safeAddress: child, txHash: "0xabc" };
+      },
+    };
+    const publicClient = {
+      getCode: async () => "0x6080" as Hex,
+    } as unknown as PublicClient;
+    const owner = {
+      account: { address: PARENT_SAFE },
+      signTypedData: async () => typedSig,
+    } as unknown as WalletClient;
+
+    const result = await deploySafeAccount({
+      owner,
+      safeOwnerAddress: PARENT_SAFE,
+      chain: base,
+      publicClient,
+      chainId: base.id,
+      httpClient,
+    });
+
+    expect(posted[1]).toEqual({ typedDataSignature: typedSig });
+    expect(configs[1]).toEqual({ timeout: 180_000 });
+    expect(result.safeAddress).toBe(child);
+    expect(result.txHash).toBe("0xabc");
+  });
+
   it("sends a strategy only when the caller set one", async () => {
     const { posted, httpClient, publicClient, owner } = harness("0x" as Hex);
 
