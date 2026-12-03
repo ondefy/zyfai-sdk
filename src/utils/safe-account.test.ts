@@ -105,11 +105,13 @@ describe("deploySafeAccount signature envelope", () => {
 
   it("signs typed-data and returns typedDataSignature when the API requests it", async () => {
     const posted: Record<string, unknown>[] = [];
+    const configs: unknown[] = [];
     const child = "0xc9C868cF19d7b59B9889115F5e4dE3C8ac21A6Cf" as Address;
     const typedSig = `0x${"33".repeat(65)}` as Hex;
     const httpClient = {
-      post: async (_url: string, body: Record<string, unknown>) => {
+      post: async (_url: string, body: Record<string, unknown>, config?: unknown) => {
         posted.push(body);
+        configs.push(config);
         return posted.length === 1
           ? {
               success: false,
@@ -144,6 +146,7 @@ describe("deploySafeAccount signature envelope", () => {
     });
 
     expect(posted[1]).toEqual({ typedDataSignature: typedSig });
+    expect(configs[1]).toEqual({ timeout: 180_000 });
     expect(result.safeAddress).toBe(child);
     expect(result.txHash).toBe("0xabc");
   });
