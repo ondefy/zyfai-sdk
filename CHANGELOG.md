@@ -1,5 +1,11 @@
 # @zyfai/sdk
 
+## 1.9.1
+
+### Patch Changes
+
+- [#113](https://github.com/ondefy/zyfai-sdk/pull/113) [`31f017b`](https://github.com/ondefy/zyfai-sdk/commit/31f017b49eba77b51500ceae78b75e76b0315f59) Thanks [@joepegler](https://github.com/joepegler)! - Treat a viem WalletClient as a wallet client in connectAccount, instead of calling eth_requestAccounts on its request method.
+
 ## 1.9.0
 
 ### Minor Changes
