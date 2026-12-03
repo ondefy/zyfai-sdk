@@ -287,9 +287,14 @@ await sdk.connectAccount(provider); // Uses provider's current chain
 
 **Nested Safe owners (multisig treasury):** connect the parent Safe, then pass the **parent Safe
 address** (not an owner EOA) as `userAddress` on `sendDeposit`. Use a `chainId` where that Safe
-is deployed (for example Ethereum `1` when the treasury only exists on mainnet). The SDK deploys
-a child Zyfai Safe owned by the parent, enables the agent session with EIP-712
-`MultiChainSession` signing, and proposes an ERC-20 `transfer` from the parent. The SDK polls
+is deployed (for example Ethereum `1` when the treasury only exists on mainnet). The parent signs
+one EIP-712 intent: the execution API deploys a child Zyfai Safe owned by the parent, installs its
+modules, enables the agent session in the same transaction and registers the session key. The
+child address is the one the API returns, which `sendDeposit` and `deploySafe` use. Before that
+deploy, `getSmartWalletAddress` returns a locally derived address that is not that child: do not
+fund it. Older execution APIs
+return a userOp hash instead; the SDK then signs it and enables the session with EIP-712
+`MultiChainSession` signing. The SDK then proposes an ERC-20 `transfer` from the parent, polls
 Safe Transaction Service and registers the on-chain hash when execution completes.
 
 A threshold above 1 connects through WalletConnect or the Safe App, which collects the other

@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { base } from "viem/chains";
 import type { Address, Hex, PublicClient, WalletClient } from "viem";
 import { deploySafeAccount } from "./safe-account";
@@ -101,6 +101,93 @@ describe("deploySafeAccount signature envelope", () => {
     expect(posted[1]!.userOpSignature).toBe(OWNER_SIGNATURE);
     expect(posted[0]).not.toHaveProperty("strategy");
     expect(posted[1]).not.toHaveProperty("strategy");
+  });
+
+  it("signs the typed data of a Safe owner and returns the child the API deployed", async () => {
+    const CHILD = "0xBd569e08Aeac0B02359307260D8FD5E3Fc233081" as Address;
+    const TYPED_SIGNATURE = `0x${"33".repeat(65)}` as Hex;
+    const posted: { body: Record<string, unknown>; config?: unknown }[] = [];
+    const httpClient = {
+      post: async (_url: string, body: Record<string, unknown>, config?: unknown) => {
+        posted.push({ body, config });
+        return posted.length === 1
+          ? {
+              success: false,
+              status: "pending",
+              signingMode: "typed-data",
+              safeAddress: CHILD,
+              threshold: 1,
+              typedData: {
+                domain: { name: "IntentExecutor", version: "v0.0.1", chainId: 8453 },
+                types: {
+                  EIP712Domain: [{ name: "name", type: "string" }],
+                  Ops: [
+                    { name: "nonce", type: "uint256" },
+                    { name: "calls", type: "Call[]" },
+                  ],
+                  Call: [
+                    { name: "to", type: "address" },
+                    { name: "value", type: "uint256" },
+                  ],
+                },
+                primaryType: "Ops",
+                message: {
+                  nonce: "0x2a",
+                  calls: [{ to: PARENT_SAFE, value: "0x0" }],
+                },
+              },
+            }
+          : {
+              success: true,
+              status: "deployed",
+              safeAddress: CHILD,
+              txHash: "0xabc",
+              sessionKeyCreated: true,
+            };
+      },
+    };
+    const signTypedData = vi.fn(async () => TYPED_SIGNATURE);
+    const owner = {
+      account: { address: OWNER_EOA },
+      signMessage: async () => {
+        throw new Error("a Safe owner must not sign raw bytes");
+      },
+      signTypedData,
+    } as unknown as WalletClient;
+
+    const result = await deploySafeAccount({
+      owner,
+      safeOwnerAddress: PARENT_SAFE,
+      chain: base,
+      publicClient: { getCode: async () => "0x6080" } as unknown as PublicClient,
+      chainId: base.id,
+      httpClient,
+    });
+
+    expect(signTypedData).toHaveBeenCalledWith({
+      account: owner.account,
+      domain: { name: "IntentExecutor", version: "v0.0.1", chainId: 8453 },
+      types: {
+        Ops: [
+          { name: "nonce", type: "uint256" },
+          { name: "calls", type: "Call[]" },
+        ],
+        Call: [
+          { name: "to", type: "address" },
+          { name: "value", type: "uint256" },
+        ],
+      },
+      primaryType: "Ops",
+      message: { nonce: 42n, calls: [{ to: PARENT_SAFE, value: 0n }] },
+    });
+    expect(posted[1]!.body).toEqual({ typedDataSignature: TYPED_SIGNATURE });
+    expect(posted[1]!.config).toMatchObject({ timeout: 180_000 });
+    expect(result).toEqual({
+      safeAddress: CHILD,
+      txHash: "0xabc",
+      isDeployed: true,
+      sessionKeyCreated: true,
+    });
   });
 
   it("sends a strategy only when the caller set one", async () => {

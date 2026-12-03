@@ -147,6 +147,7 @@ import {
   custom,
   http,
   getAddress,
+  isAddress,
   isAddressEqual,
   encodeFunctionData,
   defineChain,
@@ -1241,21 +1242,23 @@ export class ZyfaiSDK {
    */
   /**
    * Deploy the child Zyfai Safe and session for a nested (contract) owner.
+   * Returns the child to deposit into: a typed-data deploy lands where the API chose, not at
+   * the locally derived address. Null when the owner is not a nested Safe.
    * @private
    */
   private async ensureNestedOwnerReadyForDeposit(
     userAddress: string,
     chainId: SupportedChainId,
     strategy?: Strategy,
-  ): Promise<void> {
-    if (this.isPredeployed) return;
+  ): Promise<Address | null> {
+    if (this.isPredeployed) return null;
 
     const chainConfig = getChainConfig(chainId, this.rpcUrls);
     const ownerType = await getAccountType(
       userAddress as Address,
       chainConfig.publicClient,
     );
-    if (ownerType !== "Safe") return;
+    if (ownerType !== "Safe") return null;
 
     await assertParentSafeDeployedOnChain(
       userAddress as Address,
@@ -1273,8 +1276,29 @@ export class ZyfaiSDK {
       chainConfig.publicClient,
     );
     if (!childDeployed) {
-      await this.deploySafe(userAddress, chainId, strategy, true);
-      return;
+      const deployed = await this.deploySafe(
+        userAddress,
+        chainId,
+        strategy,
+        true,
+      );
+      // The recipient comes from the API: deposit only into a child the parent owns on-chain.
+      // The SDK's RPC can trail the API's by a few blocks.
+      await pollUntil(
+        () =>
+          isOwnableValidatorOwner(
+            deployed.safeAddress,
+            userAddress as Address,
+            chainConfig.publicClient,
+          ),
+        Boolean,
+        {
+          intervalMs: 3_000,
+          timeoutMs: 30_000,
+          label: `parent ${userAddress} as owner of child ${deployed.safeAddress} (no deposit sent)`,
+        },
+      );
+      return deployed.safeAddress;
     }
 
     // The install userOp can land while the follow-up v1 enable is still
@@ -1287,7 +1311,7 @@ export class ZyfaiSDK {
         `chainId=${chainId} owner=${userAddress} ` +
         `sessionActive=${this.hasActiveSessionKey}`,
     );
-    await deploySafeAccount({
+    const enabled = await deploySafeAccount({
       owner: this.getWalletClient(chainId),
       safeOwnerAddress: userAddress as Address,
       chain: chainConfig.chain,
@@ -1295,9 +1319,21 @@ export class ZyfaiSDK {
       chainId,
       httpClient: this.httpClient,
     });
-    if (!this.hasActiveSessionKey) {
+    if (
+      isAddress(enabled.safeAddress) &&
+      !isAddressEqual(enabled.safeAddress, childAddress)
+    ) {
+      throw new Error(
+        `safe-deploy returned child ${enabled.safeAddress}, not the resolved child ` +
+          `${childAddress} of ${userAddress} on chain ${chainId}. No deposit was sent.`,
+      );
+    }
+    if (enabled.sessionKeyCreated !== undefined) {
+      await this.settleIntentSessionKey(enabled.sessionKeyCreated, chainId, true);
+    } else if (!this.hasActiveSessionKey) {
       await this.createSessionKey(userAddress, chainId);
     }
+    return childAddress;
   }
 
   private async hydrateSessionWallet(): Promise<void> {
@@ -1523,6 +1559,7 @@ export class ZyfaiSDK {
       // then patch protocols and the session key.
       if (alreadyDeployed) {
         let enableTxHash = "0x0";
+        let intentSessionKey: boolean | undefined;
         if (!this.isPredeployed) {
           const enabled = await deploySafeAccount({
             owner: walletClient,
@@ -1534,8 +1571,23 @@ export class ZyfaiSDK {
             strategy: strategy ? toInternalStrategy(strategy) : "safe_strategy",
           });
           enableTxHash = enabled.txHash || "0x0";
+          intentSessionKey = enabled.sessionKeyCreated;
         }
         await this.updateUserProtocols(strategy);
+
+        if (intentSessionKey !== undefined) {
+          return {
+            success: true,
+            safeAddress,
+            txHash: enableTxHash,
+            status: "deployed",
+            sessionKeyCreated: await this.settleIntentSessionKey(
+              intentSessionKey,
+              chainId,
+              createSessionKey,
+            ),
+          };
+        }
 
         let sessionKeyCreated = false;
         if (createSessionKey) {
@@ -1589,6 +1641,22 @@ export class ZyfaiSDK {
 
       await this.updateUserProtocols(strategy);
 
+      // A typed-data deploy (Safe owner) installed the modules and enabled the sessions in one
+      // intent, at an address the API chose: there is no second userOp to sign.
+      if (deploymentResult.sessionKeyCreated !== undefined) {
+        return {
+          success: true,
+          safeAddress: deploymentResult.safeAddress,
+          txHash: deploymentResult.txHash || "0x0",
+          status: "deployed",
+          sessionKeyCreated: await this.settleIntentSessionKey(
+            deploymentResult.sessionKeyCreated,
+            chainId,
+            createSessionKey,
+          ),
+        };
+      }
+
       // The install userOp runs before smartWallet is stored, so the enable calls
       // cannot be built yet. A second owner-signed userOp enables the emissary
       // session and the v1 permission.
@@ -1629,6 +1697,34 @@ export class ZyfaiSDK {
     } catch (error) {
       console.error("Safe deployment failed:", error);
       throw new Error(`Safe deployment failed: ${(error as Error).message}`);
+    }
+  }
+
+  /**
+   * After a typed-data deploy the API registers the intent session key itself. When it could
+   * not, register it here (no signature: the deploy intent enabled the session on-chain).
+   * @private
+   */
+  private async settleIntentSessionKey(
+    created: boolean,
+    chainId: SupportedChainId,
+    requested?: boolean,
+  ): Promise<boolean> {
+    if (created) {
+      this.hasActiveSessionKey = true;
+      return true;
+    }
+    if (!requested) return false;
+    try {
+      await this.httpClient.post(ENDPOINTS.SESSION_KEYS_ADD, { chainId });
+      this.hasActiveSessionKey = true;
+      return true;
+    } catch (error) {
+      console.warn(
+        `Failed to register the intent session key on chain ${chainId}:`,
+        (error as Error).message,
+      );
+      return false;
     }
   }
 
@@ -2497,7 +2593,8 @@ export class ZyfaiSDK {
       // Get Safe address (predeployed wallets use the backend-assigned
       // address; they are never derived from the EOA).
       await this.hydrateSessionWallet();
-      const safeAddress = await this.getSafeAddressFor(userAddress, chainId);
+      // A nested owner's child is re-read after its deploy: the API picks its address.
+      let safeAddress = await this.getSafeAddressFor(userAddress, chainId);
       if (!safeAddress) {
         throw new Error("Smart wallet address is not available");
       }
@@ -2538,11 +2635,12 @@ export class ZyfaiSDK {
             chainConfig.publicClient,
             chainId,
           );
-          await this.ensureNestedOwnerReadyForDeposit(
-            userAddress,
-            chainId,
-            strategy,
-          );
+          safeAddress =
+            (await this.ensureNestedOwnerReadyForDeposit(
+              userAddress,
+              chainId,
+              strategy,
+            )) ?? safeAddress;
         } else if (!(this.isPredeployed && this.isConnectedUser(userAddress))) {
           throw new Error(
             `Safe not available for ${userAddress} on chain ${chainId}.`,
@@ -2584,11 +2682,12 @@ export class ZyfaiSDK {
           chainConfig.publicClient,
           chainId,
         );
-        await this.ensureNestedOwnerReadyForDeposit(
-          userAddress,
-          chainId,
-          strategy,
-        );
+        safeAddress =
+          (await this.ensureNestedOwnerReadyForDeposit(
+            userAddress,
+            chainId,
+            strategy,
+          )) ?? safeAddress;
       }
 
       if (allowPermit && this.isPredeployed && this.isConnectedUser(userAddress)) {

@@ -8,7 +8,7 @@ const chainId = 8453;
 const { parent, child, chain } = vi.hoisted(() => ({
   parent: "0xd11a04fbc05b4a2029c5b8843f1763e9bc8ba01f",
   child: "0xFdd317D34d974777Ef7E47F4465171C384dc2e93",
-  chain: { childDeployed: true },
+  chain: { childDeployed: true, childOwners: [] as string[] },
 }));
 
 vi.mock("../config/chains", async (importOriginal) => {
@@ -26,7 +26,8 @@ vi.mock("../config/chains", async (importOriginal) => {
           }
           return "0x";
         },
-        readContract: async () => 1n,
+        readContract: async ({ functionName }: { functionName: string }) =>
+          functionName === "getOwners" ? chain.childOwners : 1n,
       },
     }),
   };
@@ -51,6 +52,7 @@ describe("nested Safe deposit enable", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     chain.childDeployed = true;
+    chain.childOwners = [parent];
     deploySafeAccount.mockResolvedValue({
       safeAddress: child as Address,
       txHash: "0x0",
@@ -70,10 +72,10 @@ describe("nested Safe deposit enable", () => {
       ensureNestedOwnerReadyForDeposit: (
         userAddress: string,
         chainId: number,
-      ) => Promise<void>;
+      ) => Promise<Address | null>;
     };
     internal.hasActiveSessionKey = hasActiveSessionKey;
-    await internal.ensureNestedOwnerReadyForDeposit(parent, chainId);
+    return internal.ensureNestedOwnerReadyForDeposit(parent, chainId);
   }
 
   it("signs the remaining v1 enable without rewriting protocols when the session is already active", async () => {
@@ -124,8 +126,121 @@ describe("nested Safe deposit enable", () => {
       sessionKeyCreated: true,
     });
 
-    await ready(sdk, true);
+    await expect(ready(sdk, true)).resolves.toBe(child);
 
     expect(deploySafe).toHaveBeenCalledWith(parent, chainId, undefined, true);
+  });
+
+  it("deposits into the child the typed-data deploy returned, not the derived address", async () => {
+    chain.childDeployed = false;
+    const deployedChild = "0xBd569e08Aeac0B02359307260D8FD5E3Fc233081" as Address;
+    const sdk = makeSdk();
+    vi.spyOn(sdk, "deploySafe").mockResolvedValue({
+      success: true,
+      safeAddress: deployedChild,
+      txHash: "0xabc",
+      status: "deployed",
+      sessionKeyCreated: true,
+    });
+
+    await expect(ready(sdk, false)).resolves.toBe(deployedChild);
+  });
+
+  it("refuses to deposit into a deployed child the parent does not own on-chain", async () => {
+    vi.useFakeTimers();
+    chain.childDeployed = false;
+    chain.childOwners = [];
+    const sdk = makeSdk();
+    vi.spyOn(sdk, "deploySafe").mockResolvedValue({
+      success: true,
+      safeAddress: child as Address,
+      txHash: "0xabc",
+      status: "deployed",
+      sessionKeyCreated: true,
+    });
+
+    const outcome = expect(ready(sdk, false)).rejects.toThrow("no deposit sent");
+    await vi.advanceTimersByTimeAsync(31_000);
+    await outcome;
+    vi.useRealTimers();
+  });
+
+  it("refuses a deployed child that differs from the one safe-deploy reports", async () => {
+    deploySafeAccount.mockResolvedValue({
+      safeAddress: "0xBd569e08Aeac0B02359307260D8FD5E3Fc233081" as Address,
+      txHash: "0x0",
+      isDeployed: true,
+      sessionKeyCreated: true,
+    });
+
+    await expect(ready(makeSdk(), true)).rejects.toThrow("No deposit was sent");
+  });
+
+  it("does not sign a session when the typed-data enable registered it", async () => {
+    deploySafeAccount.mockResolvedValue({
+      safeAddress: child as Address,
+      txHash: "0xabc",
+      isDeployed: true,
+      sessionKeyCreated: true,
+    });
+    const sdk = makeSdk();
+    const createSessionKey = vi.spyOn(sdk, "createSessionKey");
+
+    await ready(sdk, false);
+
+    expect(createSessionKey).not.toHaveBeenCalled();
+    expect(
+      (sdk as unknown as { httpClient: { post: ReturnType<typeof vi.fn> } })
+        .httpClient.post,
+    ).not.toHaveBeenCalled();
+  });
+
+  it("registers the intent session without a signature when the API could not", async () => {
+    deploySafeAccount.mockResolvedValue({
+      safeAddress: child as Address,
+      txHash: "0xabc",
+      isDeployed: true,
+      sessionKeyCreated: false,
+    });
+    const sdk = makeSdk();
+    const createSessionKey = vi.spyOn(sdk, "createSessionKey");
+
+    await ready(sdk, false);
+
+    expect(createSessionKey).not.toHaveBeenCalled();
+    expect(
+      (sdk as unknown as { httpClient: { post: ReturnType<typeof vi.fn> } })
+        .httpClient.post,
+    ).toHaveBeenCalledWith(ENDPOINTS.SESSION_KEYS_ADD, { chainId });
+  });
+
+  it("deploySafe skips the second userOp after a typed-data deploy", async () => {
+    chain.childDeployed = false;
+    const deployedChild = "0xBd569e08Aeac0B02359307260D8FD5E3Fc233081" as Address;
+    deploySafeAccount.mockResolvedValue({
+      safeAddress: deployedChild,
+      txHash: "0xabc",
+      isDeployed: true,
+      sessionKeyCreated: true,
+    });
+    const sdk = makeSdk();
+    const internal = sdk as unknown as Record<string, unknown>;
+    for (const name of ["authenticateUser", "initializeUser", "updateUserProtocols"]) {
+      vi.spyOn(internal as never, name as never).mockResolvedValue(undefined as never);
+    }
+    vi.spyOn(internal as never, "getWalletClient" as never).mockReturnValue(
+      { account: { address: parent } } as never,
+    );
+    const createSessionKey = vi.spyOn(sdk, "createSessionKey");
+
+    await expect(sdk.deploySafe(parent, chainId, undefined, true)).resolves.toEqual({
+      success: true,
+      safeAddress: deployedChild,
+      txHash: "0xabc",
+      status: "deployed",
+      sessionKeyCreated: true,
+    });
+    expect(deploySafeAccount).toHaveBeenCalledOnce();
+    expect(createSessionKey).not.toHaveBeenCalled();
   });
 });

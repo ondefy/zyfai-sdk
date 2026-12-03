@@ -16,6 +16,7 @@ import {
 import { toSafeSmartAccount } from "permissionless/accounts";
 import {
   getAddress,
+  isAddressEqual,
   type Address,
   type Hash,
   type Hex,
@@ -60,7 +61,42 @@ export interface SafeDeploymentResult {
   safeAddress: Address;
   txHash?: Hash;
   isDeployed: boolean;
+  /**
+   * Set when the API deployed through a typed-data intent (Safe owner): whether it also
+   * registered the intent session key.
+   */
+  sessionKeyCreated?: boolean;
 }
+
+type TypedDataFields = Record<string, { name: string; type: string }[]>;
+
+/** The API serialises uint fields as hex strings; the wallet signs them as integers. */
+export const decodeTypedDataIntegers = (
+  types: TypedDataFields,
+  type: string,
+  value: unknown,
+): unknown => {
+  if (type.endsWith("]")) {
+    const inner = type.slice(0, type.lastIndexOf("["));
+    return (value as unknown[]).map((item) =>
+      decodeTypedDataIntegers(types, inner, item),
+    );
+  }
+  if (types[type]) {
+    const record = value as Record<string, unknown>;
+    return Object.fromEntries(
+      types[type].map((field) => [
+        field.name,
+        decodeTypedDataIntegers(types, field.type, record[field.name]),
+      ]),
+    );
+  }
+  if (/^u?int\d*$/.test(type)) return BigInt(value as string | number);
+  return value;
+};
+
+/** The submit call waits for the intent to execute on-chain. */
+const TYPED_DATA_DEPLOY_TIMEOUT_MS = 180_000;
 
 // Constants
 const SAFE_7579_ADDRESS = "0x7579EE8307284F293B1927136486880611F20002";
@@ -296,6 +332,16 @@ export const deploySafeAccount = async (
       userOpHashToSign?: Hex;
       safeAddress?: Address;
       status: string;
+      signingMode?: string;
+      threshold?: number;
+      expiresAt?: number;
+      sessionKeyCreated?: boolean;
+      typedData?: {
+        domain: Record<string, unknown>;
+        types: TypedDataFields;
+        primaryType: string;
+        message: Record<string, unknown>;
+      };
     };
 
     console.log("prepareResponse", prepareResponse);
@@ -305,6 +351,65 @@ export const deploySafeAccount = async (
         safeAddress: prepareResponse.safeAddress || "0x",
         txHash: "0x0",
         isDeployed: true,
+        sessionKeyCreated: prepareResponse.sessionKeyCreated,
+      };
+    }
+
+    // A Safe owner signs EIP-712 only: the API deploys the child through an intent and
+    // returns its typed data. The API wraps the owner signature; send it as the wallet returns it.
+    if (prepareResponse.signingMode === "typed-data") {
+      if (!prepareResponse.typedData) {
+        throw new Error(
+          "Backend answered typed-data without typedData. Response: " +
+            JSON.stringify(prepareResponse),
+        );
+      }
+      const { domain, types, primaryType, message } = prepareResponse.typedData;
+      const fields = Object.fromEntries(
+        Object.entries(types).filter(([name]) => name !== "EIP712Domain"),
+      );
+      console.info(
+        `[ZyfaiSDK] safe-deploy typed-data chainId=${chainId} owner=${safeOwnerAddress} ` +
+          `safe=${prepareResponse.safeAddress} threshold=${prepareResponse.threshold} ` +
+          `expiresAt=${prepareResponse.expiresAt}`,
+      );
+      const typedDataSignature = await owner.signTypedData({
+        account: owner.account,
+        domain,
+        types: fields,
+        primaryType,
+        message: decodeTypedDataIntegers(fields, primaryType, message) as Record<
+          string,
+          unknown
+        >,
+      });
+      const deployed = (await httpClient.post(
+        `${ENDPOINTS.SAFE_DEPLOY}?chainId=${chainId}`,
+        { typedDataSignature, ...strategyBody },
+        { timeout: TYPED_DATA_DEPLOY_TIMEOUT_MS },
+      )) as {
+        success: boolean;
+        safeAddress?: Address;
+        txHash?: string;
+        status: string;
+        sessionKeyCreated?: boolean;
+      };
+      if (!deployed.success || !deployed.safeAddress) {
+        throw new Error(`Safe deployment failed: ${JSON.stringify(deployed)}`);
+      }
+      if (
+        prepareResponse.safeAddress &&
+        !isAddressEqual(deployed.safeAddress, prepareResponse.safeAddress)
+      ) {
+        throw new Error(
+          `safe-deploy deployed ${deployed.safeAddress}, not the prepared ${prepareResponse.safeAddress}`,
+        );
+      }
+      return {
+        safeAddress: deployed.safeAddress,
+        txHash: deployed.txHash as Hash | undefined,
+        isDeployed: true,
+        sessionKeyCreated: deployed.sessionKeyCreated ?? false,
       };
     }
 
