@@ -1092,6 +1092,19 @@ export class ZyfaiSDK {
         "Invalid account parameter. Expected private key string or wallet provider.",
       );
     }
+    if (provider.account && provider.transport) {
+      const accountField = provider.account as
+        | Address
+        | { address: Address; type?: string };
+      const resolvedAddress =
+        typeof accountField === "string"
+          ? accountField
+          : accountField.address;
+      if (!resolvedAddress) {
+        throw new Error("Wallet client is missing account address");
+      }
+      return getAddress(resolvedAddress);
+    }
     if (provider.request) {
       const eip1193 =
         typeof provider.request === "function"
@@ -1126,19 +1139,6 @@ export class ZyfaiSDK {
         );
       }
       return getAddress(accountAddress);
-    }
-    if (provider.account && provider.transport) {
-      const accountField = provider.account as
-        | Address
-        | { address: Address; type?: string };
-      const resolvedAddress =
-        typeof accountField === "string"
-          ? accountField
-          : accountField.address;
-      if (!resolvedAddress) {
-        throw new Error("Wallet client is missing account address");
-      }
-      return getAddress(resolvedAddress);
     }
     throw new Error(
       "Invalid wallet provider. Expected EIP-1193 provider or viem WalletClient.",
@@ -1223,8 +1223,36 @@ export class ZyfaiSDK {
         );
       }
 
-      // Handle modern wallet providers (EIP-1193 providers)
-      if (provider.request) {
+      // A viem WalletClient also has request. Check it first so an HTTP or
+      // local-account client is not asked for eth_requestAccounts.
+      if (provider.account && provider.transport) {
+        // Wagmi / viem WalletClient — keep the instance (transport is bound to it).
+        const accountField = provider.account as
+          | Address
+          | { address: Address; type?: string };
+        const resolvedAddress =
+          typeof accountField === "string"
+            ? accountField
+            : accountField.address;
+        if (!resolvedAddress) {
+          throw new Error("Wallet client is missing account address");
+        }
+
+        const hasSignMessage =
+          typeof provider.signMessage === "function" &&
+          typeof provider.request === "function";
+        this.walletClient = hasSignMessage
+          ? (provider as WalletClient)
+          : createWalletClient({
+              account: provider.account,
+              chain: chainConfig.chain,
+              transport: provider.transport,
+            });
+
+        connectedAddress = getAddress(resolvedAddress);
+        this.currentProvider = null; // No event support for viem clients
+        this.currentChainId = chainId; // Store chain ID for consistency
+      } else if (provider.request) {
         const eip1193 =
           typeof provider.request === "function"
             ? provider
@@ -1267,37 +1295,9 @@ export class ZyfaiSDK {
         this.currentProvider = eip1193;
         this.currentChainId = chainId; // Store chain ID for consistency
 
-        // Set up event listener for account changes
         if (provider.on) {
           provider.on("accountsChanged", this.handleAccountsChanged.bind(this));
         }
-      } else if (provider.account && provider.transport) {
-        // Wagmi / viem WalletClient — keep the instance (transport is bound to it).
-        const accountField = provider.account as
-          | Address
-          | { address: Address; type?: string };
-        const resolvedAddress =
-          typeof accountField === "string"
-            ? accountField
-            : accountField.address;
-        if (!resolvedAddress) {
-          throw new Error("Wallet client is missing account address");
-        }
-
-        const hasSignMessage =
-          typeof provider.signMessage === "function" &&
-          typeof provider.request === "function";
-        this.walletClient = hasSignMessage
-          ? (provider as WalletClient)
-          : createWalletClient({
-              account: provider.account,
-              chain: chainConfig.chain,
-              transport: provider.transport,
-            });
-
-        connectedAddress = getAddress(resolvedAddress);
-        this.currentProvider = null; // No event support for viem clients
-        this.currentChainId = chainId; // Store chain ID for consistency
       } else {
         throw new Error(
           "Invalid wallet provider. Expected EIP-1193 provider or viem WalletClient.",
