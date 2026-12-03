@@ -1277,15 +1277,26 @@ export class ZyfaiSDK {
       return;
     }
 
+    // The install userOp can land while the follow-up v1 enable is still
+    // unsigned, and login can report an active session before that permission
+    // is enabled. Sign only that userOp. deploySafe's already-deployed branch
+    // also calls updateUserProtocols, which would rewrite customized protocol
+    // selections on every later deposit, including when nothing is left to sign.
+    console.info(
+      `[ZyfaiSDK] nested deposit signing pending enable only ` +
+        `chainId=${chainId} owner=${userAddress} ` +
+        `sessionActive=${this.hasActiveSessionKey}`,
+    );
+    await deploySafeAccount({
+      owner: this.getWalletClient(chainId),
+      safeOwnerAddress: userAddress as Address,
+      chain: chainConfig.chain,
+      publicClient: chainConfig.publicClient,
+      chainId,
+      httpClient: this.httpClient,
+    });
     if (!this.hasActiveSessionKey) {
-      try {
-        await this.createSessionKey(userAddress, chainId);
-      } catch (sessionError) {
-        console.warn(
-          "Failed to create session key for nested owner:",
-          (sessionError as Error).message,
-        );
-      }
+      await this.createSessionKey(userAddress, chainId);
     }
   }
 

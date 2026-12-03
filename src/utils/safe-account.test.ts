@@ -99,5 +99,24 @@ describe("deploySafeAccount signature envelope", () => {
     });
 
     expect(posted[1]!.userOpSignature).toBe(OWNER_SIGNATURE);
+    expect(posted[0]).not.toHaveProperty("strategy");
+    expect(posted[1]).not.toHaveProperty("strategy");
+  });
+
+  it("sends a strategy only when the caller set one", async () => {
+    const { posted, httpClient, publicClient, owner } = harness("0x" as Hex);
+
+    await deploySafeAccount({
+      owner,
+      safeOwnerAddress: OWNER_EOA,
+      chain: base,
+      publicClient,
+      chainId: base.id,
+      httpClient,
+      strategy: "degen_strategy",
+    });
+
+    expect(posted[0]).toEqual({ strategy: "degen_strategy" });
+    expect(posted[1]).toMatchObject({ strategy: "degen_strategy" });
   });
 });

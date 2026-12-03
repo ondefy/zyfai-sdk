@@ -273,7 +273,7 @@ export const deploySafeAccount = async (
       chainId,
       publicClient,
       safeOwnerAddress,
-      strategy = "safe_strategy",
+      strategy,
     } = config;
 
     if (!owner || !owner.account) {
@@ -283,10 +283,14 @@ export const deploySafeAccount = async (
     }
 
     console.log("strategy", strategy);
+    // Only send a strategy the caller set. The API stores one whenever it is
+    // present, including when the Safe is already deployed and nothing is left
+    // to sign. Callers that want the conservative default pass it explicitly.
+    const strategyBody = strategy ? { strategy } : {};
     // Step 1: Call backend to get userOpHashToSign
     const prepareResponse = (await httpClient.post(
       `${ENDPOINTS.SAFE_DEPLOY}?chainId=${chainId}`,
-      { strategy }
+      strategyBody
     )) as {
       success: boolean;
       userOpHashToSign?: Hex;
@@ -361,7 +365,7 @@ export const deploySafeAccount = async (
     // Step 3: Call backend again with the signature to complete deployment
     const deployResponse = (await httpClient.post(
       `${ENDPOINTS.SAFE_DEPLOY}?chainId=${chainId}`,
-      { userOpSignature: signatureToSubmit, strategy }
+      { userOpSignature: signatureToSubmit, ...strategyBody }
     )) as {
       success: boolean;
       safeAddress?: Address;
