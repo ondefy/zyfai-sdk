@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { Address } from "viem";
 import { ENDPOINTS } from "../config/endpoints";
+import * as safeAccount from "../utils/safe-account";
 import { ZyfaiSDK } from "./ZyfaiSDK";
 
 const chainId = 8453;
@@ -33,19 +34,28 @@ vi.mock("../config/chains", async (importOriginal) => {
 
 describe("nested Safe deposit enable", () => {
   const get = vi.fn();
+  const deploySafeAccount = vi.spyOn(safeAccount, "deploySafeAccount");
 
   const makeSdk = () => {
     const sdk = ZyfaiSDK.forUser(
       { apiKey: "test-key" },
       { accessToken: "test-jwt", eoa: parent, userId: "user" },
     );
-    Object.assign(sdk, { httpClient: { get, post: vi.fn(), hasAuthToken: () => true } });
+    Object.assign(sdk, {
+      httpClient: { get, post: vi.fn(), hasAuthToken: () => true },
+      walletClient: { account: { address: parent } },
+    });
     return sdk;
   };
 
   beforeEach(() => {
     vi.clearAllMocks();
     chain.childDeployed = true;
+    deploySafeAccount.mockResolvedValue({
+      safeAddress: child as Address,
+      txHash: "0x0",
+      isDeployed: true,
+    });
     get.mockImplementation(async (path: string) => {
       if (path === ENDPOINTS.DATA_BY_EOA(parent)) {
         return { agent: child, chains: [chainId] };
@@ -66,19 +76,41 @@ describe("nested Safe deposit enable", () => {
     await internal.ensureNestedOwnerReadyForDeposit(parent, chainId);
   }
 
-  it("signs the remaining v1 enable when the child exists and the session is already active", async () => {
+  it("signs the remaining v1 enable without rewriting protocols when the session is already active", async () => {
     const sdk = makeSdk();
-    const deploySafe = vi.spyOn(sdk, "deploySafe").mockResolvedValue({
-      success: true,
-      safeAddress: child as Address,
-      txHash: "0x0",
-      status: "deployed",
-      sessionKeyCreated: false,
-    });
+    const deploySafe = vi.spyOn(sdk, "deploySafe");
+    const createSessionKey = vi.spyOn(sdk, "createSessionKey");
+    const updateUserProtocols = vi.spyOn(
+      sdk as unknown as { updateUserProtocols: () => Promise<void> },
+      "updateUserProtocols",
+    );
 
     await ready(sdk, true);
 
-    expect(deploySafe).toHaveBeenCalledWith(parent, chainId, undefined, false);
+    expect(deploySafe).not.toHaveBeenCalled();
+    expect(createSessionKey).not.toHaveBeenCalled();
+    expect(updateUserProtocols).not.toHaveBeenCalled();
+    expect(deploySafeAccount).toHaveBeenCalledOnce();
+    expect(deploySafeAccount.mock.calls[0]?.[0]).not.toHaveProperty("strategy");
+  });
+
+  it("creates a session without rewriting protocols when the child is deployed and the session is inactive", async () => {
+    const sdk = makeSdk();
+    const deploySafe = vi.spyOn(sdk, "deploySafe");
+    const createSessionKey = vi
+      .spyOn(sdk, "createSessionKey")
+      .mockResolvedValue({ success: true, userId: "user" });
+    const updateUserProtocols = vi.spyOn(
+      sdk as unknown as { updateUserProtocols: () => Promise<void> },
+      "updateUserProtocols",
+    );
+
+    await ready(sdk, false);
+
+    expect(deploySafe).not.toHaveBeenCalled();
+    expect(updateUserProtocols).not.toHaveBeenCalled();
+    expect(deploySafeAccount).toHaveBeenCalledOnce();
+    expect(createSessionKey).toHaveBeenCalledWith(parent, chainId);
   });
 
   it("still deploys and creates a session when the child is not on chain", async () => {

@@ -1272,16 +1272,32 @@ export class ZyfaiSDK {
       childAddress,
       chainConfig.publicClient,
     );
+    if (!childDeployed) {
+      await this.deploySafe(userAddress, chainId, strategy, true);
+      return;
+    }
+
     // The install userOp can land while the follow-up v1 enable is still
-    // unsigned. deploySafe signs that userOp when the child is already on
-    // chain, and does not prompt when the API returns no userOpHashToSign.
-    // Login can report an active session before that permission is enabled.
-    await this.deploySafe(
-      userAddress,
-      chainId,
-      strategy,
-      !childDeployed || !this.hasActiveSessionKey,
+    // unsigned, and login can report an active session before that permission
+    // is enabled. Sign only that userOp. deploySafe's already-deployed branch
+    // also calls updateUserProtocols, which would rewrite customized protocol
+    // selections on every later deposit, including when nothing is left to sign.
+    console.info(
+      `[ZyfaiSDK] nested deposit signing pending enable only ` +
+        `chainId=${chainId} owner=${userAddress} ` +
+        `sessionActive=${this.hasActiveSessionKey}`,
     );
+    await deploySafeAccount({
+      owner: this.getWalletClient(chainId),
+      safeOwnerAddress: userAddress as Address,
+      chain: chainConfig.chain,
+      publicClient: chainConfig.publicClient,
+      chainId,
+      httpClient: this.httpClient,
+    });
+    if (!this.hasActiveSessionKey) {
+      await this.createSessionKey(userAddress, chainId);
+    }
   }
 
   private async hydrateSessionWallet(): Promise<void> {
