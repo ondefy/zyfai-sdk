@@ -22,6 +22,7 @@ import {
   type PublicClient,
   type WalletClient,
   fromHex,
+  hashMessage,
   toHex,
 } from "viem";
 import type { Chain } from "viem/chains";
@@ -257,6 +258,72 @@ export const getAccountType = async (
   }
 };
 
+const ERC1271_MAGIC_VALUE = "0x1626ba7e";
+
+const ERC1271_ABI = [
+  {
+    type: "function",
+    name: "isValidSignature",
+    stateMutability: "view",
+    inputs: [
+      { name: "dataHash", type: "bytes32" },
+      { name: "signature", type: "bytes" },
+    ],
+    outputs: [{ type: "bytes4" }],
+  },
+] as const;
+
+/**
+ * Run the validator's own ERC-1271 check before the API pays for the userOp.
+ *
+ * `OwnableValidator` verifies the owner signature over
+ * `ECDSA.toEthSignedMessageHash(userOpHash)` by calling `isValidSignature` on the
+ * owner contract. A wallet connected as the parent Safe hashes that payload as a
+ * text string before wrapping it in a `SafeMessage`, so the digests differ and the
+ * userOp reverts with `AA23 reverted GS026`. This read is the same call, one block
+ * earlier, so the caller learns why instead of paying for a reverting operation.
+ */
+const assertContractOwnerAcceptsSignature = async ({
+  ownerAddress,
+  userOpHashToSign,
+  signature,
+  publicClient,
+}: {
+  ownerAddress: Address;
+  userOpHashToSign: Hex;
+  signature: Hex;
+  publicClient: PublicClient;
+}): Promise<void> => {
+  const dataHash = hashMessage({ raw: userOpHashToSign });
+  let result: unknown;
+  try {
+    result = await publicClient.readContract({
+      address: ownerAddress,
+      abi: ERC1271_ABI,
+      functionName: "isValidSignature",
+      args: [dataHash, signature],
+    });
+  } catch (error) {
+    throw new Error(
+      `Owner contract ${ownerAddress} rejected the deploy signature ` +
+        `(${(error as Error).message.split("\n")[0]}). A Safe connected as the account cannot sign ` +
+        "this user operation: it hashes the hash as text, and the child validator checks the raw " +
+        "bytes, which reverts with AA23 reverted GS026. Connect an owner wallet and pass the Safe " +
+        "to createSafeOwnerProvider.",
+    );
+  }
+  if (
+    typeof result !== "string" ||
+    result.toLowerCase() !== ERC1271_MAGIC_VALUE
+  ) {
+    throw new Error(
+      `Owner contract ${ownerAddress} did not accept the deploy signature (isValidSignature ` +
+        `returned ${String(result)}). Connect an owner wallet and pass the Safe to ` +
+        "createSafeOwnerProvider.",
+    );
+  }
+};
+
 export interface DeploySafeAccountConfig extends SafeAccountWriteConfig {
   httpClient: any; // HttpClient instance from SDK
   chainId: SupportedChainId;
@@ -317,17 +384,11 @@ export const deploySafeAccount = async (
 
     const userOpHashToSign = prepareResponse.userOpHashToSign;
 
-    // Step 2: Sign the userOpHashToSign with the user's wallet
-    const userOpSignature = await owner.signMessage({
-      account: owner.account,
-      message: { raw: userOpHashToSign },
-    });
-
     // The execution API registers `safeOwnerAddress` as the OwnableValidator owner. When that
     // owner is a contract, `CheckSignatures.recoverNSignatures` only reaches it through the Safe
     // `v == 0` sentinel; a bare 65-byte signature is ecrecovered to an EOA and the userOp fails
-    // with AA24. `owner.signMessage` already signed the EIP-191 digest the validator checks, so
-    // only the contract-signature envelope is missing.
+    // with AA24. `owner.signMessage` signs the EIP-191 digest the validator checks, so only the
+    // contract-signature envelope is missing.
     const ownerAddress = getAddress(safeOwnerAddress);
     // An unreachable RPC must not break the EOA deploy path, which needs no envelope. A contract
     // owner then reaches the bundler unwrapped and fails with AA24, exactly as before this check.
@@ -348,10 +409,30 @@ export const deploySafeAccount = async (
       : wrapContractSignature
         ? "contract"
         : "eoa";
+    const signerAddress = owner.account.address
+      ? getAddress(owner.account.address)
+      : undefined;
     console.info(
       `[ZyfaiSDK] safe-deploy signature chainId=${chainId} owner=${ownerAddress} ` +
-        `ownerKind=${ownerKind} wrapped=${wrapContractSignature}`,
+        `ownerKind=${ownerKind} signer=${signerAddress ?? "unknown"} ` +
+        `wrapped=${wrapContractSignature}`,
     );
+
+    // Step 2: Sign the userOpHashToSign with the user's wallet
+    const userOpSignature = await owner.signMessage({
+      account: owner.account,
+      message: { raw: userOpHashToSign },
+    });
+
+    if (wrapContractSignature) {
+      await assertContractOwnerAcceptsSignature({
+        ownerAddress,
+        userOpHashToSign,
+        signature: userOpSignature,
+        publicClient,
+      });
+    }
+
     const signatureToSubmit = wrapContractSignature
       ? buildSafeSignatureBytes([
           {
