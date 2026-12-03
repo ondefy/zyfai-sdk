@@ -1,5 +1,11 @@
 # @zyfai/sdk
 
+## 1.8.3
+
+### Patch Changes
+
+- [#111](https://github.com/ondefy/zyfai-sdk/pull/111) [`fed86f2`](https://github.com/ondefy/zyfai-sdk/commit/fed86f28ea4fa20b573a9bd33e6df6a7fe845dea) Thanks [@joepegler](https://github.com/joepegler)! - Nested deposits on an already deployed child Safe sign a pending enable without rewriting protocol selections.
+
 ## 1.8.2
 
 ### Patch Changes
