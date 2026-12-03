@@ -147,7 +147,6 @@ import {
   custom,
   http,
   getAddress,
-  stringToHex,
   isAddressEqual,
   encodeFunctionData,
   defineChain,
@@ -519,42 +518,6 @@ export class ZyfaiSDK {
    *
    * @returns Promise that resolves when authentication is complete
    */
-  private async signSiwePersonalSign(
-    userAddress: Address,
-    messageString: string,
-  ): Promise<Hex> {
-    const hexMessage = stringToHex(messageString);
-    const provider = this.currentProvider;
-    if (provider?.request) {
-      const paramVariants: ReadonlyArray<readonly [Hex | string, Hex | string]> = [
-        [hexMessage, userAddress],
-        [messageString, userAddress],
-        [userAddress, hexMessage],
-        [userAddress, messageString],
-      ];
-      let lastError: unknown;
-      for (const params of paramVariants) {
-        try {
-          return (await provider.request({
-            method: "personal_sign",
-            params,
-          })) as Hex;
-        } catch (error) {
-          lastError = error;
-        }
-      }
-      throw lastError instanceof Error
-        ? lastError
-        : new Error(String(lastError));
-    }
-
-    const walletClient = this.getWalletClient();
-    return walletClient.signMessage({
-      account: userAddress,
-      message: messageString,
-    });
-  }
-
   private authenticateUser(): Promise<void> {
     if (this.authenticatedUserId !== null || this.httpClient.hasAuthToken()) {
       return Promise.resolve();
@@ -636,11 +599,10 @@ export class ZyfaiSDK {
         issuedAt: issuedAt.toISOString(),
       };
 
-      // Step 4: Sign the message (WalletConnect Safe: prefer EIP-1193 personal_sign)
-      const signature = await this.signSiwePersonalSign(
-        userAddress,
-        messageString,
-      );
+      const signature = await walletClient.signMessage({
+        account: userAddress,
+        message: messageString,
+      });
 
       // Step 5: Login with message object (not string) and signature
       const loginResponse = await this.httpClient.post<LoginResponse>(
@@ -2049,26 +2011,16 @@ export class ZyfaiSDK {
       );
 
       if (accountType === "Safe") {
-        const childCode = await this.getSafeAddressFor(userAddress, chainId);
-        const childDeployed =
-          childCode &&
-          (await isSafeDeployed(childCode, chainConfig.publicClient));
-        if (childDeployed) {
-          return this.registerNestedIntentSessionKey(
-            userAddress,
-            chainId,
-            undefined,
-          );
-        }
-        await this.assertOwnerSafeOnSessionChains(
-          userAddress as Address,
-          sessions,
+        return this.registerNestedIntentSessionKey(
+          userAddress,
+          chainId,
+          undefined,
         );
       }
 
       const signingParams: SigningParams = {
         permitGenericPolicy,
-        ignoreSecurityAttestations: accountType === "Safe",
+        ignoreSecurityAttestations: false,
       };
 
       // Sign the session key with derived signing params
@@ -2108,47 +2060,10 @@ export class ZyfaiSDK {
   }
 
   /**
-   * Internal method to sign session key
+   * Internal method to sign session key for an EOA owner.
+   * Nested Safe owners register through {@link registerNestedIntentSessionKey}.
    * @private
    */
-  /**
-   * A nested Safe owner signs one MultiChainSession covering every chain in the
-   * session configuration, and the child validates that signature against the
-   * owner through ERC-1271 on each of them. A chain where the owner has no code
-   * would accept the signature nowhere, so refuse rather than sign it.
-   *
-   * The session list is not filtered here: the execution API rebuilds the digest
-   * from its own configuration, so dropping a chain client-side would change the
-   * hash and the signature would be rejected everywhere.
-   * @private
-   */
-  private async assertOwnerSafeOnSessionChains(
-    ownerAddress: Address,
-    sessions: Session[],
-  ): Promise<void> {
-    const chainIds = [
-      ...new Set(sessions.map((session) => Number(session.chainId))),
-    ].filter(isSupportedChain);
-
-    const missing: number[] = [];
-    await Promise.all(
-      chainIds.map(async (id) => {
-        const { publicClient } = getChainConfig(id, this.rpcUrls);
-        const code = await publicClient.getCode({ address: ownerAddress });
-        if (!code || code === "0x") missing.push(id);
-      }),
-    );
-
-    if (missing.length > 0) {
-      throw new Error(
-        `Owner Safe ${ownerAddress} has no code on chain(s) ${missing
-          .sort((a, b) => a - b)
-          .join(", ")} covered by the session configuration. ` +
-          `Deploy the Safe there, or restrict the user's chains, before signing the session.`,
-      );
-    }
-  }
-
   private async signSessionKey(
     userAddress: string,
     chainId: SupportedChainId,

@@ -75,13 +75,6 @@ export interface SDKConfig {
   rpcUrls?: RpcUrlsConfig;
   /** Optional attribution string sent on SIWE login. */
   referralSource?: string;
-  /**
-   * @deprecated Nested Safe deploy uses execution API `POST /users/safe-deploy`
-   * typed-data; no browser orchestrator proxy is required.
-   */
-  rhinestoneOrchestratorUrl?: string;
-  /** @deprecated See {@link SDKConfig.rhinestoneOrchestratorUrl}. */
-  accountSalt?: string;
   /** @internal Local integration tests only — not part of the public SDK contract. */
   executionApiUrl?: string;
   /** @internal Local integration tests only — not part of the public SDK contract. */

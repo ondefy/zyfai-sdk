@@ -1,9 +1,9 @@
 /**
- * EIP-1193 provider for a threshold-1 parent Safe.
+ * Test-only EIP-1193 provider for a threshold-1 parent Safe.
  *
- * The owner is the wallet already connected by the integrator (viem wallet
- * client, local account, or EIP-1193 provider). A 2-of-4 Safe connects through
- * WalletConnect or the Safe App instead, because one signer cannot execute it.
+ * Integration tests sign with `PRIVATE_KEY` through
+ * `createNestedSafeDepositProvider`. Partners connect the Safe itself with
+ * WalletConnect or the Safe App. This module is not exported from `@zyfai/sdk`.
  */
 
 import {
@@ -96,7 +96,7 @@ export interface SafeOwnerProviderConfig {
  * `eth_requestAccounts` returns the Safe. `personal_sign` and
  * `eth_signTypedData_v4` produce signatures the Safe accepts via `isValidSignature`.
  * `eth_sendTransaction` calls `execTransaction` and waits for the receipt.
- * Pass this object to {@link ZyfaiSDK.connectAccount}.
+ * Used by integration tests. Not part of the published package entry.
  */
 export interface SafeOwnerProvider {
   /**
@@ -112,63 +112,22 @@ export interface SafeOwnerProvider {
 }
 
 /**
- * Create an EIP-1193 provider that signs and executes as a threshold-1 Safe.
+ * Create an EIP-1193 provider that signs as a threshold-1 Safe.
  *
  * @remarks
- * Pass the provider to {@link ZyfaiSDK.connectAccount}. The address it returns
- * is the Safe. Pass that same address as `userAddress` on
- * {@link ZyfaiSDK.sendDeposit} and {@link ZyfaiSDK.withdrawFunds}. Withdrawals
- * settle to the Safe. The owner wallet pays gas for `execTransaction`.
+ * Integration tests only, via `createNestedSafeDepositProvider`. The published
+ * SDK does not export this. A partner connects the Safe with WalletConnect or
+ * the Safe App.
  *
- * This helper is only for threshold 1. A 2-of-4 Safe (four owners, two
- * signatures required) must be connected with WalletConnect or the Safe App.
- * That wallet collects the second signature. `sendDeposit` then proposes the
- * transfer from the parent Safe and polls Safe Transaction Service until the
- * co-signers execute it. Do not pass one signer of a 2-of-4 to this function.
- *
- * @param config - Safe address, the owner wallet, and the chain where the Safe is deployed.
+ * @param config - Safe address, the owner key or wallet, and the chain where the Safe is deployed.
  * @returns A provider whose account is `config.safeAddress`.
  *
- * @throws If `safeAddress` is not an address, or `owner` is not a wallet client, account, or EIP-1193 provider.
- * @throws If the Safe has no code on `config.chain`. Choose the chain where the Safe was deployed.
- * @throws If the threshold is above 1. Connect a 2-of-4 through its wallet provider.
+ * @throws If `safeAddress` is not an address, or `owner` cannot sign.
+ * @throws If the Safe has no code on `config.chain`.
+ * @throws If the threshold is above 1.
  * @throws If the wallet address is not an owner of the Safe.
- * @throws If `isValidSignature` rejects the owner signature.
  *
- * @example
- * ```typescript
- * import { createSafeOwnerProvider, ZyfaiSDK } from "@zyfai/sdk";
- * import { createWalletClient, custom } from "viem";
- * import { base } from "viem/chains";
- *
- * // Threshold-1 Safe. `owner` is the wallet the user already connected.
- * const owner = createWalletClient({
- *   chain: base,
- *   transport: custom(window.ethereum),
- * });
- * const provider = await createSafeOwnerProvider({
- *   safeAddress: "0xParentSafe",
- *   owner,
- *   chain: base,
- * });
- * const sdk = new ZyfaiSDK({ apiKey: process.env.ZYFAI_API_KEY! });
- * const parent = await sdk.connectAccount(provider, 8453);
- * const sent = await sdk.sendDeposit(parent, 8453, "100000", "USDC");
- * await sdk.waitForDepositCredit(sent.registration.id, 8453);
- * ```
- *
- * @example
- * ```typescript
- * // 2-of-4 treasury. Do not use createSafeOwnerProvider.
- * // safeWalletProvider is WalletConnect or the Safe App, connected as the Safe.
- * const parent = await sdk.connectAccount(safeWalletProvider, 1);
- * const sent = await sdk.sendDeposit(parent, 1, "1000000", "USDC");
- * // Returns after another owner executes the Safe transaction.
- * await sdk.waitForDepositCredit(sent.registration.id, 1);
- * ```
- *
- * @see ZyfaiSDK.connectAccount
- * @see ZyfaiSDK.sendDeposit
+ * @internal
  */
 export async function createSafeOwnerProvider(
   config: SafeOwnerProviderConfig,
