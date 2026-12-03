@@ -147,6 +147,7 @@ import {
   custom,
   http,
   getAddress,
+  stringToHex,
   isAddressEqual,
   encodeFunctionData,
   defineChain,
@@ -231,7 +232,7 @@ import {
   enrichPortfolioWithFees,
   enrichRebalanceLog,
 } from "../utils/zyfi-fees";
-import { SiweMessage } from "siwe";
+import { createSiweMessage } from "viem/siwe";
 
 /** Thrown when {@link ZyfaiSDK.waitForDepositCredit} exceeds its polling timeout. */
 class DepositCreditTimeoutError extends Error {
@@ -324,6 +325,10 @@ export class ZyfaiSDK {
   private sessionEoa: Address | null = null;
   /** When set, profile writes use agent-accessible endpoints instead of PATCH /users/me. */
   private sessionChannel?: UserSessionAuth["channel"];
+  /** Serialize concurrent connectAccount calls (e.g. React StrictMode double mount). */
+  private connectAccountInFlight: Promise<Address> | null = null;
+  /** One SIWE prompt at a time. Register must not send a second personal_sign. */
+  private authenticateUserInFlight: Promise<void> | null = null;
 
   /**
    * Create an SDK instance with an existing Zyfai user JWT (no wallet connected).
@@ -514,19 +519,75 @@ export class ZyfaiSDK {
    *
    * @returns Promise that resolves when authentication is complete
    */
-  private async authenticateUser(): Promise<void> {
-    try {
-      // Skip if already authenticated
-      if (this.authenticatedUserId !== null) {
-        return;
+  private async signSiwePersonalSign(
+    userAddress: Address,
+    messageString: string,
+  ): Promise<Hex> {
+    const hexMessage = stringToHex(messageString);
+    const provider = this.currentProvider;
+    if (provider?.request) {
+      const paramVariants: ReadonlyArray<readonly [Hex | string, Hex | string]> = [
+        [hexMessage, userAddress],
+        [messageString, userAddress],
+        [userAddress, hexMessage],
+        [userAddress, messageString],
+      ];
+      let lastError: unknown;
+      for (const params of paramVariants) {
+        try {
+          return (await provider.request({
+            method: "personal_sign",
+            params,
+          })) as Hex;
+        } catch (error) {
+          lastError = error;
+        }
       }
-      if (this.httpClient.hasAuthToken()) {
+      throw lastError instanceof Error
+        ? lastError
+        : new Error(String(lastError));
+    }
+
+    const walletClient = this.getWalletClient();
+    return walletClient.signMessage({
+      account: userAddress,
+      message: messageString,
+    });
+  }
+
+  private authenticateUser(): Promise<void> {
+    if (this.authenticatedUserId !== null || this.httpClient.hasAuthToken()) {
+      return Promise.resolve();
+    }
+    if (!this.authenticateUserInFlight) {
+      this.authenticateUserInFlight = this.performAuthenticateUser().finally(
+        () => {
+          this.authenticateUserInFlight = null;
+        },
+      );
+    }
+    return this.authenticateUserInFlight;
+  }
+
+  private async performAuthenticateUser(): Promise<void> {
+    try {
+      if (this.authenticatedUserId !== null || this.httpClient.hasAuthToken()) {
         return;
       }
 
       const walletClient = this.getWalletClient();
+      const rawAccount = walletClient.account;
+      const connected =
+        typeof rawAccount === "string"
+          ? rawAccount
+          : rawAccount?.address;
+      if (!connected) {
+        throw new Error(
+          "Wallet account address is missing. Call connectAccount() after the wallet is connected.",
+        );
+      }
       // Ensure address is EIP-55 checksummed (required by SIWE)
-      const userAddress = getAddress(walletClient.account!.address);
+      const userAddress = getAddress(connected);
       // Use stored chain ID if available (for private key connections), otherwise use wallet client's chain or default
       const chainId = this.currentChainId || walletClient.chain?.id || 8453; // Default to Base
 
@@ -556,25 +617,30 @@ export class ZyfaiSDK {
         domain = new URL(this.executionApiUrl).host;
       }
 
-      const messageObj = new SiweMessage({
+      const issuedAt = new Date();
+      const messageFields = {
         address: userAddress,
-        chainId: chainId,
-        domain: domain,
+        chainId,
+        domain,
         nonce: challengeResponse.nonce,
         statement: "Sign in with Ethereum",
-        uri: uri,
-        version: "1",
-        issuedAt: new Date().toISOString(),
-      });
+        uri,
+        version: "1" as const,
+        issuedAt,
+      };
+      // viem formats the EIP-4361 string. The `siwe` package parser needs Node's
+      // Buffer and throws in Vite (`reading 'from'`).
+      const messageString = createSiweMessage(messageFields);
+      const messageObj = {
+        ...messageFields,
+        issuedAt: issuedAt.toISOString(),
+      };
 
-      // Step 3: Create the message string for signing
-      const messageString = messageObj.prepareMessage();
-
-      // Step 4: Sign the message
-      const signature = await walletClient.signMessage({
-        account: walletClient.account!,
-        message: messageString,
-      });
+      // Step 4: Sign the message (WalletConnect Safe: prefer EIP-1193 personal_sign)
+      const signature = await this.signSiwePersonalSign(
+        userAddress,
+        messageString,
+      );
 
       // Step 5: Login with message object (not string) and signature
       const loginResponse = await this.httpClient.post<LoginResponse>(
@@ -683,6 +749,11 @@ export class ZyfaiSDK {
       };
 
       // Add global fields that stay at root level
+      if (request.smartWallet !== undefined)
+        payload.smartWallet = request.smartWallet;
+      if (request.executorProxy !== undefined)
+        payload.executorProxy = request.executorProxy;
+      if (request.chains !== undefined) payload.chains = request.chains;
       if (request.omniAccount !== undefined)
         payload.omniAccount = request.omniAccount;
       if (request.agentName !== undefined)
@@ -1045,6 +1116,73 @@ export class ZyfaiSDK {
    * const provider = await connector.getProvider();
    * await sdk.connectAccount(provider);
    */
+  private async resolveConnectAddress(account: string | any): Promise<Address> {
+    if (typeof account === "string") {
+      let privateKey = account;
+      if (!privateKey.startsWith("0x")) {
+        privateKey = `0x${privateKey}`;
+      }
+      return privateKeyToAccount(privateKey as Hex).address;
+    }
+    const provider = account;
+    if (!provider) {
+      throw new Error(
+        "Invalid account parameter. Expected private key string or wallet provider.",
+      );
+    }
+    if (provider.request) {
+      const eip1193 =
+        typeof provider.request === "function"
+          ? provider
+          : typeof provider.provider?.request === "function"
+            ? provider.provider
+            : null;
+      if (!eip1193) {
+        throw new Error(
+          "Wallet provider has no EIP-1193 request method. Pass the connector getProvider() result.",
+        );
+      }
+      const accounts = (await eip1193.request({
+        method: "eth_accounts",
+      })) as ReadonlyArray<string | { address: string }>;
+      const fallbackAccounts =
+        accounts?.length > 0
+          ? accounts
+          : ((await eip1193.request({
+              method: "eth_requestAccounts",
+            })) as ReadonlyArray<string | { address: string }>);
+      const raw = fallbackAccounts?.[0];
+      const accountAddress =
+        typeof raw === "string"
+          ? raw
+          : typeof raw?.address === "string"
+            ? raw.address
+            : undefined;
+      if (!accountAddress) {
+        throw new Error(
+          "Wallet returned an account without an address. Reconnect via WalletConnect.",
+        );
+      }
+      return getAddress(accountAddress);
+    }
+    if (provider.account && provider.transport) {
+      const accountField = provider.account as
+        | Address
+        | { address: Address; type?: string };
+      const resolvedAddress =
+        typeof accountField === "string"
+          ? accountField
+          : accountField.address;
+      if (!resolvedAddress) {
+        throw new Error("Wallet client is missing account address");
+      }
+      return getAddress(resolvedAddress);
+    }
+    throw new Error(
+      "Invalid wallet provider. Expected EIP-1193 provider or viem WalletClient.",
+    );
+  }
+
   async connectAccount(
     account: string | any,
     chainId: SupportedChainId = 8453 as SupportedChainId,
@@ -1053,6 +1191,22 @@ export class ZyfaiSDK {
       throw new Error(`Unsupported chain ID: ${chainId}`);
     }
 
+    const resolvedAddress = await this.resolveConnectAddress(account);
+    if (
+      this.sessionEoa &&
+      this.httpClient.hasAuthToken() &&
+      this.authenticatedUserId !== null &&
+      isAddressEqual(resolvedAddress, this.sessionEoa)
+    ) {
+      this.currentChainId = chainId;
+      return resolvedAddress;
+    }
+
+    if (this.connectAccountInFlight) {
+      return this.connectAccountInFlight;
+    }
+
+  const connect = (async (): Promise<Address> => {
     // Reset authentication when connecting a new account
     this.authenticatedUserId = null;
     this.isPredeployed = false;
@@ -1109,22 +1263,46 @@ export class ZyfaiSDK {
 
       // Handle modern wallet providers (EIP-1193 providers)
       if (provider.request) {
-        const accounts = await provider.request({
+        const eip1193 =
+          typeof provider.request === "function"
+            ? provider
+            : typeof provider.provider?.request === "function"
+              ? provider.provider
+              : null;
+        if (!eip1193) {
+          throw new Error(
+            "Wallet provider has no EIP-1193 request method. Pass the connector getProvider() result.",
+          );
+        }
+
+        const accounts = (await eip1193.request({
           method: "eth_requestAccounts",
-        });
+        })) as ReadonlyArray<string | { address: string }>;
 
         if (!accounts || accounts.length === 0) {
           throw new Error("No accounts found in wallet provider");
         }
 
-        this.walletClient = createWalletClient({
-          account: accounts[0],
-          chain: chainConfig.chain,
-          transport: custom(provider),
-        });
+        const raw = accounts[0];
+        const accountAddress =
+          typeof raw === "string"
+            ? raw
+            : typeof raw?.address === "string"
+              ? raw.address
+              : undefined;
+        if (!accountAddress) {
+          throw new Error(
+            "Wallet returned an account without an address. Reconnect via WalletConnect.",
+          );
+        }
 
-        connectedAddress = accounts[0];
-        this.currentProvider = provider;
+        connectedAddress = getAddress(accountAddress);
+        this.walletClient = createWalletClient({
+          account: connectedAddress,
+          chain: chainConfig.chain,
+          transport: custom(eip1193),
+        });
+        this.currentProvider = eip1193;
         this.currentChainId = chainId; // Store chain ID for consistency
 
         // Set up event listener for account changes
@@ -1132,14 +1310,30 @@ export class ZyfaiSDK {
           provider.on("accountsChanged", this.handleAccountsChanged.bind(this));
         }
       } else if (provider.account && provider.transport) {
-        // Handle viem WalletClient or similar objects
-        this.walletClient = createWalletClient({
-          account: provider.account,
-          chain: chainConfig.chain,
-          transport: provider.transport,
-        });
+        // Wagmi / viem WalletClient — keep the instance (transport is bound to it).
+        const accountField = provider.account as
+          | Address
+          | { address: Address; type?: string };
+        const resolvedAddress =
+          typeof accountField === "string"
+            ? accountField
+            : accountField.address;
+        if (!resolvedAddress) {
+          throw new Error("Wallet client is missing account address");
+        }
 
-        connectedAddress = provider.account.address;
+        const hasSignMessage =
+          typeof provider.signMessage === "function" &&
+          typeof provider.request === "function";
+        this.walletClient = hasSignMessage
+          ? (provider as WalletClient)
+          : createWalletClient({
+              account: provider.account,
+              chain: chainConfig.chain,
+              transport: provider.transport,
+            });
+
+        connectedAddress = getAddress(resolvedAddress);
         this.currentProvider = null; // No event support for viem clients
         this.currentChainId = chainId; // Store chain ID for consistency
       } else {
@@ -1153,6 +1347,16 @@ export class ZyfaiSDK {
     await this.authenticateUser();
 
     return connectedAddress;
+  })();
+
+    this.connectAccountInFlight = connect;
+    try {
+      return await connect;
+    } finally {
+      if (this.connectAccountInFlight === connect) {
+        this.connectAccountInFlight = null;
+      }
+    }
   }
 
   /**
@@ -1235,6 +1439,65 @@ export class ZyfaiSDK {
   }
 
   /**
+   * Nested Safe owners use intent sessions: finish any pending safe-deploy typed-data
+   * (install or emissary enable), then register with chainId only.
+   * @private
+   */
+  private async registerNestedIntentSessionKey(
+    userAddress: string,
+    chainId: SupportedChainId,
+    strategy?: InternalStrategy,
+  ): Promise<SessionKeyResponse> {
+    if (!this.authenticatedUserId) {
+      throw new Error(
+        "User ID not available. Please ensure authentication completed successfully.",
+      );
+    }
+
+    const chainConfig = getChainConfig(chainId, this.rpcUrls);
+    await deploySafeAccount({
+      owner: this.getWalletClient(chainId),
+      safeOwnerAddress: userAddress as Address,
+      chain: chainConfig.chain,
+      publicClient: chainConfig.publicClient,
+      chainId,
+      httpClient: this.httpClient,
+      strategy,
+    });
+
+    const activation = await this.httpClient.post<AddSessionKeyResponse>(
+      ENDPOINTS.SESSION_KEYS_ADD,
+      { chainId },
+    );
+
+    this.hasActiveSessionKey = true;
+
+    return {
+      success: true,
+      userId: this.authenticatedUserId,
+      message: "Intent session key registered",
+      alreadyActive: false,
+      sessionActivation: activation,
+    };
+  }
+
+  private async registerNestedChildProfile(
+    childAddress: Address,
+    chainId: SupportedChainId,
+    strategy?: Strategy,
+  ): Promise<void> {
+    await this.updateUserProfile({
+      smartWallet: childAddress,
+      executorProxy: true,
+      chains: [chainId],
+      strategy,
+      protocols: [],
+      autoSelectProtocols: false,
+      asset: "USDC",
+    });
+  }
+
+  /**
    * SIWE login sets predeployed. Agent sessions (`forUser`) do not, so read it
    * from the user record before allowing a transfer to an undeployed pool Safe.
    * @private
@@ -1264,14 +1527,9 @@ export class ZyfaiSDK {
     );
 
     const childAddress = await this.getSafeAddressFor(userAddress, chainId);
-    if (!childAddress) {
-      throw new Error("Child smart wallet address is not available");
-    }
-
-    const childDeployed = await isSafeDeployed(
-      childAddress,
-      chainConfig.publicClient,
-    );
+    const childDeployed = childAddress
+      ? await isSafeDeployed(childAddress, chainConfig.publicClient)
+      : false;
     if (!childDeployed) {
       await this.deploySafe(userAddress, chainId, strategy, true);
       return;
@@ -1347,6 +1605,28 @@ export class ZyfaiSDK {
     if (!deriveIfMissing) return null;
 
     const chainConfig = getChainConfig(chainId, this.rpcUrls);
+
+    const ownerType = await getAccountType(
+      userAddress as Address,
+      chainConfig.publicClient,
+    );
+    if (ownerType === "Safe") {
+      if (this.isConnectedUser(userAddress) && this.connectedSmartWallet) {
+        return this.connectedSmartWallet;
+      }
+      try {
+        if (this.httpClient.hasAuthToken()) {
+          const me = await this.httpClient.get<{ smartWallet?: string | null }>(
+            ENDPOINTS.USER_ME,
+          );
+          if (me?.smartWallet) return getAddress(me.smartWallet);
+        }
+      } catch {
+        // SIWE or profile read may not be ready yet
+      }
+      return null;
+    }
+
     return getDeterministicSafeAddress({
       safeOwnerAddress: userAddress as Address,
       chain: chainConfig.chain,
@@ -1384,9 +1664,17 @@ export class ZyfaiSDK {
 
     const chainConfig = getChainConfig(chainId, this.rpcUrls);
 
+    const ownerType = await getAccountType(
+      userAddress as Address,
+      chainConfig.publicClient,
+    );
+
     // Resolve the address (predeployed wallets are never derived locally).
     const safeAddress = await this.getSafeAddressFor(userAddress, chainId);
     if (!safeAddress) {
+      if (ownerType === "Safe") {
+        throw new Error("NESTED_CHILD_UNREGISTERED");
+      }
       throw new Error("Smart wallet address is not available");
     }
 
@@ -1492,18 +1780,26 @@ export class ZyfaiSDK {
 
       const walletClient = this.getWalletClient(chainId);
       const chainConfig = getChainConfig(chainId, this.rpcUrls);
+      const ownerAccountType = await getAccountType(
+        userAddress as Address,
+        chainConfig.publicClient,
+      );
+      const nestedSafeOwner = ownerAccountType === "Safe";
 
       // Nested children are assigned by safe-deploy, not the local CREATE2
       // address. Prefer the registered wallet so a second deploySafe is a no-op.
       const safeAddress = await this.getSafeAddressFor(userAddress, chainId);
-      if (!safeAddress) {
-        throw new Error("Smart wallet address is not available");
+      if (!safeAddress && !nestedSafeOwner) {
+        throw new Error(
+          ownerAccountType === "EOA"
+            ? "For nested deploy, connect WalletConnect as the parent Safe contract address, not the owner EOA."
+            : "Smart wallet address is not available",
+        );
       }
 
-      const alreadyDeployed = await isSafeDeployed(
-        safeAddress,
-        chainConfig.publicClient,
-      );
+      const alreadyDeployed = safeAddress
+        ? await isSafeDeployed(safeAddress, chainConfig.publicClient)
+        : false;
 
       // Verify that userAddress is an EOA (only if not already deployed to save RPC calls)
       // if (!alreadyDeployed) {
@@ -1521,7 +1817,7 @@ export class ZyfaiSDK {
 
       // If already deployed, sign any remaining emissary and v1 enable userOp,
       // then patch protocols and the session key.
-      if (alreadyDeployed) {
+      if (alreadyDeployed && safeAddress) {
         let enableTxHash = "0x0";
         if (!this.isPredeployed) {
           const enabled = await deploySafeAccount({
@@ -1532,6 +1828,7 @@ export class ZyfaiSDK {
             chainId,
             httpClient: this.httpClient,
             strategy: strategy ? toInternalStrategy(strategy) : "safe_strategy",
+            childSafeAddress: safeAddress,
           });
           enableTxHash = enabled.txHash || "0x0";
         }
@@ -1570,6 +1867,7 @@ export class ZyfaiSDK {
         chainId,
         httpClient: this.httpClient,
         strategy: internalStrategy,
+        childSafeAddress: safeAddress ?? undefined,
       });
 
       // Reset session key status since deploying a new Safe invalidates
@@ -1587,12 +1885,20 @@ export class ZyfaiSDK {
         );
       }
 
+      if (nestedSafeOwner) {
+        await this.registerNestedChildProfile(
+          deploymentResult.safeAddress,
+          chainId,
+          strategy,
+        );
+      }
+
       await this.updateUserProtocols(strategy);
 
       // The install userOp runs before smartWallet is stored, so the enable calls
       // cannot be built yet. A second owner-signed userOp enables the emissary
       // session and the v1 permission.
-      if (!this.isPredeployed) {
+      if (!this.isPredeployed && !nestedSafeOwner) {
         await deploySafeAccount({
           owner: walletClient,
           safeOwnerAddress: userAddress as Address,
@@ -1601,6 +1907,7 @@ export class ZyfaiSDK {
           chainId,
           httpClient: this.httpClient,
           strategy: internalStrategy,
+          childSafeAddress: deploymentResult.safeAddress,
         });
       }
 
@@ -1742,6 +2049,17 @@ export class ZyfaiSDK {
       );
 
       if (accountType === "Safe") {
+        const childCode = await this.getSafeAddressFor(userAddress, chainId);
+        const childDeployed =
+          childCode &&
+          (await isSafeDeployed(childCode, chainConfig.publicClient));
+        if (childDeployed) {
+          return this.registerNestedIntentSessionKey(
+            userAddress,
+            chainId,
+            undefined,
+          );
+        }
         await this.assertOwnerSafeOnSessionChains(
           userAddress as Address,
           sessions,

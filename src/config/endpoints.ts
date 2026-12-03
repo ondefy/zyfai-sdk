@@ -126,6 +126,7 @@ export const ENDPOINTS = {
 
   // Session Keys
   SESSION_KEYS_CONFIG: "/session-keys/config",
+  SESSION_KEYS_INTENT_ENABLE: "/session-keys/intent/enable-calldata",
   SESSION_KEYS_ADD: "/session-keys/add",
 
   // Protocols

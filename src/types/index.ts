@@ -75,6 +75,13 @@ export interface SDKConfig {
   rpcUrls?: RpcUrlsConfig;
   /** Optional attribution string sent on SIWE login. */
   referralSource?: string;
+  /**
+   * @deprecated Nested Safe deploy uses execution API `POST /users/safe-deploy`
+   * typed-data; no browser orchestrator proxy is required.
+   */
+  rhinestoneOrchestratorUrl?: string;
+  /** @deprecated See {@link SDKConfig.rhinestoneOrchestratorUrl}. */
+  accountSalt?: string;
   /** @internal Local integration tests only — not part of the public SDK contract. */
   executionApiUrl?: string;
   /** @internal Local integration tests only — not part of the public SDK contract. */
@@ -155,6 +162,8 @@ export interface DeploySafeResponse {
 // User Profile types
 
 export interface UpdateUserProfileRequest {
+  smartWallet?: Address;
+  executorProxy?: boolean;
   strategy?: string;
   protocols?: string[];
   autoSelectProtocols?: boolean;
@@ -170,6 +179,8 @@ export interface UpdateUserProfileRequest {
 
 /** @internal */
 export interface UpdateUserProfileInternalRequest {
+  smartWallet?: Address;
+  executorProxy?: boolean;
   omniAccount?: boolean;
   chains?: number[];
   agentName?: string;
@@ -224,9 +235,11 @@ export interface LoginResponse {
 
 /** @internal */
 export interface AddSessionKeyRequest {
-  signer: Address;
-  hash: Hex;
-  nonces: number[];
+  signer?: Address;
+  hash?: Hex;
+  nonces?: number[];
+  /** Intent-only registration after owner-signed Emissary enable on chain. */
+  chainId?: number;
 }
 
 /** @internal */
