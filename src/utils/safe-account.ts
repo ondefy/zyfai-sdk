@@ -43,7 +43,6 @@ import {
   signMultiChainSessionTypedData,
   wrapNestedSafeOwnerSignature,
 } from "./safe-signature";
-
 export interface SafeAccountReadConfig {
   safeOwnerAddress: Address;
   chain: Chain;
@@ -263,6 +262,72 @@ export interface DeploySafeAccountConfig extends SafeAccountWriteConfig {
   strategy?: InternalStrategy;
 }
 
+type SafeDeployTypedData = {
+  domain: Record<string, unknown>;
+  types: Record<string, unknown>;
+  primaryType: string;
+  message: Record<string, unknown>;
+};
+
+type SafeDeployPrepareResponse = {
+  success: boolean;
+  userOpHashToSign?: Hex;
+  safeAddress?: Address;
+  status: string;
+  signingMode?: string;
+  typedData?: SafeDeployTypedData;
+};
+
+const signNestedSafeDeployTypedData = async (
+  owner: WalletClient,
+  parentSafe: Address,
+  typedData: SafeDeployTypedData,
+): Promise<Hex> => {
+  if (!owner.account) {
+    throw new Error("Wallet not connected. Please connect your wallet first.");
+  }
+  return owner.signTypedData({
+    account: parentSafe,
+    domain: typedData.domain,
+    types: typedData.types,
+    primaryType: typedData.primaryType,
+    message: typedData.message,
+  } as Parameters<WalletClient["signTypedData"]>[0]);
+};
+
+/** The typed-data submit returns once the intent has executed on-chain. */
+const TYPED_DATA_DEPLOY_TIMEOUT_MS = 180_000;
+
+const completeSafeDeploy = async (
+  config: DeploySafeAccountConfig,
+  strategyBody: Record<string, unknown>,
+  body: Record<string, unknown>,
+  requestConfig?: { timeout: number },
+): Promise<SafeDeploymentResult> => {
+  const deployResponse = (await config.httpClient.post(
+    `${ENDPOINTS.SAFE_DEPLOY}?chainId=${config.chainId}`,
+    { ...body, ...strategyBody },
+    requestConfig,
+  )) as {
+    success: boolean;
+    safeAddress?: Address;
+    txHash?: string;
+    status: string;
+  };
+
+  if (!deployResponse.success) {
+    throw new Error(
+      `Safe deployment failed: ${JSON.stringify(deployResponse)}`,
+    );
+  }
+
+  return {
+    safeAddress: deployResponse.safeAddress || "0x",
+    txHash: deployResponse.txHash as Hash | undefined,
+    isDeployed: true,
+  };
+};
+
 export const deploySafeAccount = async (
   config: DeploySafeAccountConfig
 ): Promise<SafeDeploymentResult> => {
@@ -291,16 +356,15 @@ export const deploySafeAccount = async (
     const prepareResponse = (await httpClient.post(
       `${ENDPOINTS.SAFE_DEPLOY}?chainId=${chainId}`,
       strategyBody
-    )) as {
-      success: boolean;
-      userOpHashToSign?: Hex;
-      safeAddress?: Address;
-      status: string;
-    };
+    )) as SafeDeployPrepareResponse;
 
     console.log("prepareResponse", prepareResponse);
 
-    if (prepareResponse.success && !prepareResponse.userOpHashToSign) {
+    if (
+      prepareResponse.success &&
+      !prepareResponse.userOpHashToSign &&
+      prepareResponse.signingMode !== "typed-data"
+    ) {
       return {
         safeAddress: prepareResponse.safeAddress || "0x",
         txHash: "0x0",
@@ -308,9 +372,33 @@ export const deploySafeAccount = async (
       };
     }
 
+    if (prepareResponse.signingMode === "typed-data") {
+      if (!prepareResponse.typedData) {
+        throw new Error(
+          "Backend returned signingMode typed-data without typedData. Response: " +
+            JSON.stringify(prepareResponse),
+        );
+      }
+      const parentSafe = getAddress(safeOwnerAddress);
+      console.info(
+        `[ZyfaiSDK] safe-deploy typed-data chainId=${chainId} owner=${parentSafe}`,
+      );
+      const typedDataSignature = await signNestedSafeDeployTypedData(
+        owner,
+        parentSafe,
+        prepareResponse.typedData,
+      );
+      return completeSafeDeploy(
+        config,
+        strategyBody,
+        { typedDataSignature },
+        { timeout: TYPED_DATA_DEPLOY_TIMEOUT_MS },
+      );
+    }
+
     if (!prepareResponse.userOpHashToSign) {
       throw new Error(
-        "Backend did not return userOpHashToSign. Response: " +
+        "Backend did not return userOpHashToSign or typed-data to sign. Response: " +
           JSON.stringify(prepareResponse)
       );
     }
@@ -362,28 +450,9 @@ export const deploySafeAccount = async (
         ])
       : userOpSignature;
 
-    // Step 3: Call backend again with the signature to complete deployment
-    const deployResponse = (await httpClient.post(
-      `${ENDPOINTS.SAFE_DEPLOY}?chainId=${chainId}`,
-      { userOpSignature: signatureToSubmit, ...strategyBody }
-    )) as {
-      success: boolean;
-      safeAddress?: Address;
-      txHash?: string;
-      status: string;
-    };
-
-    if (!deployResponse.success) {
-      throw new Error(
-        `Safe deployment failed: ${JSON.stringify(deployResponse)}`
-      );
-    }
-
-    return {
-      safeAddress: deployResponse.safeAddress || "0x",
-      txHash: deployResponse.txHash as Hash | undefined,
-      isDeployed: true,
-    };
+    return completeSafeDeploy(config, strategyBody, {
+      userOpSignature: signatureToSubmit,
+    });
   } catch (error) {
     throw new Error(
       `Failed to deploy Safe account: ${(error as Error).message}`

@@ -1,5 +1,17 @@
 # @zyfai/sdk
 
+## 1.9.1
+
+### Patch Changes
+
+- [#113](https://github.com/ondefy/zyfai-sdk/pull/113) [`31f017b`](https://github.com/ondefy/zyfai-sdk/commit/31f017b49eba77b51500ceae78b75e76b0315f59) Thanks [@joepegler](https://github.com/joepegler)! - Treat a viem WalletClient as a wallet client in connectAccount, instead of calling eth_requestAccounts on its request method.
+
+## 1.9.0
+
+### Minor Changes
+
+- [#113](https://github.com/ondefy/zyfai-sdk/pull/113) [`021f53c`](https://github.com/ondefy/zyfai-sdk/commit/021f53cfe5cd4e4fd00b315d6219fd99a469f159) Thanks [@joepegler](https://github.com/joepegler)! - Sign nested Safe deploy as EIP-712 typed data from the execution API, and register the intent session with chain id only. `createSafeOwnerProvider` is no longer a public export; the private-key threshold-1 fixture stays in the integration tests.
+
 ## 1.8.3
 
 ### Patch Changes
