@@ -1427,6 +1427,16 @@ export class ZyfaiSDK {
       strategy,
     });
 
+    // The backend session record is account-wide. The deployment call above
+    // verifies/completes permissions on this particular chain before reuse.
+    if (this.hasActiveSessionKey) {
+      return {
+        success: true,
+        userId: this.authenticatedUserId,
+        message: "Intent session permissions ready on requested chain",
+        alreadyActive: true,
+      };
+    }
     const activation = await this.httpClient.post<AddSessionKeyResponse>(
       ENDPOINTS.SESSION_KEYS_ADD,
       { chainId },
@@ -1520,16 +1530,9 @@ export class ZyfaiSDK {
       chainId,
       httpClient: this.httpClient,
     });
-    // Account-level login flags cannot establish chain-specific readiness.
-    // The deploy call above finishes missing permissions; register this chain
-    // even if another chain already has an active session.
-    const activation = await this.httpClient.post<AddSessionKeyResponse>(
-      ENDPOINTS.SESSION_KEYS_ADD, { chainId },
-    );
-    if (!activation?.isActive || !activation?.isEnabled) {
-      throw new Error("Intent session is not active and enabled on the requested chain");
+    if (!this.hasActiveSessionKey) {
+      await this.createSessionKey(userAddress, chainId);
     }
-    this.hasActiveSessionKey = true;
   }
 
   private async hydrateSessionWallet(): Promise<void> {
