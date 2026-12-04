@@ -30,13 +30,13 @@ describe("deriveNestedSafeOnboardingStep", () => {
     ).toBe("deploy");
   });
 
-  it("suggests register when session is inactive", () => {
+  it("suggests deploy when session is inactive", () => {
     expect(
       deriveNestedSafeOnboardingStep({
         ...nestedBase,
         sessionActive: false,
       }),
-    ).toBe("register");
+    ).toBe("deploy");
   });
 
   it("suggests deposit then withdraw when funded", () => {

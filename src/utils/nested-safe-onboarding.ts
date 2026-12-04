@@ -78,8 +78,9 @@ export function deriveNestedSafeOnboardingStep(
   flags: NestedSafeOnboardingFlags,
 ): NestedSafeOnboardingStep {
   if (!flags.isNestedOwner) return "deploy";
-  if (!flags.childRegistered || !flags.childDeployed) return "deploy";
-  if (!flags.sessionActive) return "register";
+  if (!flags.childRegistered || !flags.childDeployed || !flags.sessionActive) {
+    return "deploy";
+  }
   if (!flags.hasPortfolioBalance) return "deposit";
   if (flags.hasPortfolioBalance) return "withdraw";
   return "ready";

@@ -66,7 +66,7 @@ describe("getNestedSafeOnboardingStatus session readiness", () => {
     return sdk;
   }
 
-  it("suggests register when the account session is active but the requested chain still needs signing", async () => {
+  it("suggests deploy when the account session is active but the requested chain still needs signing", async () => {
     post.mockImplementation(async (url: string) => {
       if (url.includes(`${ENDPOINTS.SAFE_DEPLOY}?chainId=${arbitrumChainId}`)) {
         return {
@@ -95,10 +95,10 @@ describe("getNestedSafeOnboardingStatus session readiness", () => {
       {},
     );
     expect(status.sessionActive).toBe(false);
-    expect(status.suggestedStep).toBe("register");
+    expect(status.suggestedStep).toBe("deploy");
   });
 
-  it("advances past register when the requested chain permissions are ready", async () => {
+  it("advances to deposit when the requested chain permissions are ready", async () => {
     post.mockImplementation(async (url: string) => {
       if (url.includes(`${ENDPOINTS.SAFE_DEPLOY}?chainId=${chainId}`)) {
         return { success: true, status: "deployed", safeAddress: child };
