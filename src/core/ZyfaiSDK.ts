@@ -1826,7 +1826,7 @@ export class ZyfaiSDK {
    * @param userAddress - User's EOA address (the connected EOA, not the smart wallet address)
    * @param chainId - Target chain ID
    * @param strategy - Optional strategy selection: "conservative" (default), "aggressive" or "yieldmaxxing"
-   * @param createSessionKey - If true, automatically creates a session key after deployment (default: false)
+   * @param createSessionKey - For EOA owners, if true, creates a session key after deployment (default: false). Nested Safe owners always register the session after deploy.
    * @returns Deployment response with Safe address and transaction hash
    *
    * @example
@@ -1899,6 +1899,7 @@ export class ZyfaiSDK {
         chainConfig.publicClient,
       );
       const nestedSafeOwner = ownerAccountType === "Safe";
+      const registerSession = nestedSafeOwner || Boolean(createSessionKey);
 
       // Nested children are assigned by safe-deploy, not the local CREATE2
       // address. Prefer the registered wallet so a second deploySafe is a no-op.
@@ -1949,7 +1950,7 @@ export class ZyfaiSDK {
         await this.updateUserProtocols(strategy);
 
         let sessionKeyCreated = false;
-        if (createSessionKey) {
+        if (registerSession) {
           try {
             await this.createSessionKey(userAddress, chainId);
             sessionKeyCreated = true;
@@ -2025,14 +2026,12 @@ export class ZyfaiSDK {
         });
       }
 
-      // Optionally create session key after deployment
       let sessionKeyCreated = false;
-      if (createSessionKey) {
+      if (registerSession) {
         try {
           await this.createSessionKey(userAddress, chainId);
           sessionKeyCreated = true;
         } catch (sessionKeyError) {
-          // Log the error but don't fail deployment
           console.warn(
             "Failed to create session key after Safe deployment:",
             (sessionKeyError as Error).message,

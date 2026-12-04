@@ -1,5 +1,11 @@
 # @zyfai/sdk
 
+## 1.10.1
+
+### Patch Changes
+
+- [#123](https://github.com/ondefy/zyfai-sdk/pull/123) [`8505682`](https://github.com/ondefy/zyfai-sdk/commit/8505682a7f6c6465c346d59bf4a5b24fa77b2486) Thanks [@joepegler](https://github.com/joepegler)! - Nested Safe `deploySafe` always registers the agent session after deploy. `getNestedSafeOnboardingStatus` no longer returns a `register` suggested step.
+
 ## 1.10.0
 
 ### Minor Changes

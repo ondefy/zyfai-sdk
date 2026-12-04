@@ -278,7 +278,6 @@ export interface SmartWalletResponse {
 /** Next nested-parent action after wallet connect (integrator-owned). */
 export type NestedSafeOnboardingStep =
   | "deploy"
-  | "register"
   | "deposit"
   | "withdraw"
   | "ready";
