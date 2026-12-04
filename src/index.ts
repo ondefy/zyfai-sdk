@@ -52,6 +52,13 @@ export {
 
 export { getManagedAssets } from "./config/managed-assets";
 
+export {
+  deriveNestedSafeOnboardingStep,
+  buildNestedSafeOnboardingStatus,
+  portfolioHasWithdrawableBalance,
+  type NestedSafeOnboardingFlags,
+} from "./utils/nested-safe-onboarding";
+
 /** Direct transfer, same-chain ETH wrap, or Relay swap. */
 export {
   resolveDepositRoute,
@@ -230,6 +237,9 @@ export type {
   PortfolioByChain,
   PortfolioDetailed,
   PortfolioDetailedResponse,
+  NestedSafeOnboardingStep,
+  NestedSafeOnboardingStatus,
+  NestedSafeOnboardingStatusResponse,
   AsyncWithdrawal,
   AsyncWithdrawalStatus,
   staleBalances,

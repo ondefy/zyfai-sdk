@@ -138,6 +138,7 @@ import type {
   HistoryAssetType,
   SendDepositParams,
   NestedSafeDepositReference,
+  NestedSafeOnboardingStatusResponse,
   SwapDepositParams,
   SwapDepositQuote,
   SwapDepositOrder,
@@ -197,6 +198,8 @@ import {
   getAccountType,
   isSafeDeployed,
   isOwnableValidatorOwner,
+  isSafeDeployPermissionsReady,
+  postSafeDeployPrepare,
   signSessionKey,
   type SigningParams,
 } from "../utils/safe-account";
@@ -204,6 +207,10 @@ import {
   assertParentSafeDeployedOnChain,
   waitForExactSafeDepositExecution,
 } from "../utils/nested-safe-deposit";
+import {
+  buildNestedSafeOnboardingStatus,
+  portfolioHasWithdrawableBalance,
+} from "../utils/nested-safe-onboarding";
 import {
   toInternalStrategy,
   toDataStrategy,
@@ -1424,6 +1431,18 @@ export class ZyfaiSDK {
    * (install or emissary enable), then register with chainId only.
    * @private
    */
+  /**
+   * Read-only probe for nested owners: on-chain session permissions on `chainId`.
+   * Mirrors the early-return branch in {@link deploySafeAccount} without signing.
+   * @private
+   */
+  private async isNestedChainSessionPermissionsReady(
+    chainId: SupportedChainId,
+  ): Promise<boolean> {
+    const prepare = await postSafeDeployPrepare(this.httpClient, chainId);
+    return isSafeDeployPermissionsReady(prepare);
+  }
+
   private async registerNestedIntentSessionKey(
     userAddress: string,
     chainId: SupportedChainId,
@@ -1691,6 +1710,104 @@ export class ZyfaiSDK {
       address: safeAddress,
       isDeployed,
       isOwner,
+    };
+  }
+
+  /**
+   * Nested-parent onboarding snapshot for a connected parent Safe address.
+   *
+   * @group Deposits and withdrawals
+   *
+   * @remarks Combines child resolution ({@link ZyfaiSDK.getSmartWalletAddress}),
+   * session state (account registration plus per-chain safe-deploy readiness),
+   * and portfolio balances
+   * ({@link ZyfaiSDK.getPortfolio}). Wallet connect remains integrator-side.
+   *
+   * @param userAddress - Parent Safe address from {@link ZyfaiSDK.connectAccount}
+   * @param chainId - Target chain (deployment and session are per chain)
+   */
+  async getNestedSafeOnboardingStatus(
+    userAddress: string,
+    chainId: SupportedChainId,
+  ): Promise<NestedSafeOnboardingStatusResponse> {
+    if (!userAddress) {
+      throw new Error("User address is required");
+    }
+    if (!isSupportedChain(chainId)) {
+      throw new Error(`Unsupported chain ID: ${chainId}`);
+    }
+
+    await this.authenticateUser();
+    this.assertConnectedUser(userAddress);
+
+    const chainConfig = getChainConfig(chainId, this.rpcUrls);
+    const isNestedOwner =
+      (await getAccountType(userAddress as Address, chainConfig.publicClient)) ===
+      "Safe";
+
+    let child: SmartWalletResponse | null = null;
+    let childRegistered = false;
+    let childDeployed = false;
+    try {
+      child = await this.getSmartWalletAddress(userAddress, chainId);
+      childRegistered = true;
+      childDeployed = child.isDeployed;
+    } catch (error) {
+      const message = (error as Error).message;
+      if (message !== "NESTED_CHILD_UNREGISTERED") {
+        throw error;
+      }
+    }
+
+    let accountSessionRegistered = false;
+    try {
+      const details = await this.getUserDetails("USDC");
+      accountSessionRegistered = Boolean(details.hasActiveSessionKey);
+    } catch {
+      // Login or profile fetch can fail before first deploy; treat as inactive.
+    }
+
+    let chainSessionReady = false;
+    if (isNestedOwner && childDeployed) {
+      try {
+        chainSessionReady =
+          await this.isNestedChainSessionPermissionsReady(chainId);
+      } catch {
+        // safe-deploy can fail before the child is fully registered; treat as inactive.
+      }
+    }
+
+    const sessionActive = chainSessionReady && accountSessionRegistered;
+
+    let hasPortfolioBalance = false;
+    if (childRegistered) {
+      try {
+        const portfolio = await this.getPortfolio(userAddress);
+        hasPortfolioBalance = portfolioHasWithdrawableBalance(
+          portfolio.portfolio,
+        );
+      } catch {
+        // Portfolio is optional for the deploy/register steps.
+      }
+    }
+
+    const status = buildNestedSafeOnboardingStatus(
+      {
+        isNestedOwner,
+        childRegistered,
+        childDeployed,
+        sessionActive:
+          sessionActive && childDeployed && childRegistered,
+        hasPortfolioBalance,
+      },
+      child,
+    );
+
+    return {
+      success: true,
+      userAddress,
+      chainId,
+      status,
     };
   }
 

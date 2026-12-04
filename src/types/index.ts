@@ -275,6 +275,31 @@ export interface SmartWalletResponse {
   isOwner: boolean;
 }
 
+/** Next nested-parent action after wallet connect (integrator-owned). */
+export type NestedSafeOnboardingStep =
+  | "deploy"
+  | "register"
+  | "deposit"
+  | "withdraw"
+  | "ready";
+
+export interface NestedSafeOnboardingStatus {
+  isNestedOwner: boolean;
+  childRegistered: boolean;
+  childDeployed: boolean;
+  sessionActive: boolean;
+  hasPortfolioBalance: boolean;
+  suggestedStep: NestedSafeOnboardingStep;
+  child: SmartWalletResponse | null;
+}
+
+export interface NestedSafeOnboardingStatusResponse {
+  success: boolean;
+  userAddress: string;
+  chainId: number;
+  status: NestedSafeOnboardingStatus;
+}
+
 export interface Protocol {
   id: string;
   name: string;
