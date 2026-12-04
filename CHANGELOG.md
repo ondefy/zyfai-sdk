@@ -1,5 +1,11 @@
 # @zyfai/sdk
 
+## 1.9.2
+
+### Patch Changes
+
+- [#115](https://github.com/ondefy/zyfai-sdk/pull/115) [`95a33ca`](https://github.com/ondefy/zyfai-sdk/commit/95a33ca1e1930e582bddda1efb3755e752751262) Thanks [@PaulDeFi](https://github.com/PaulDeFi)! - Wait up to 180 seconds for the typed-data Safe deploy, which the execution API answers only after the intent executes on-chain.
+
 ## 1.9.1
 
 ### Patch Changes
