@@ -269,7 +269,7 @@ type SafeDeployTypedData = {
   message: Record<string, unknown>;
 };
 
-type SafeDeployPrepareResponse = {
+export type SafeDeployPrepareResponse = {
   success: boolean;
   userOpHashToSign?: Hex;
   safeAddress?: Address;
@@ -277,6 +277,28 @@ type SafeDeployPrepareResponse = {
   signingMode?: string;
   typedData?: SafeDeployTypedData;
 };
+
+/** True when safe-deploy reports on-chain permissions are ready (no owner signature pending). */
+export function isSafeDeployPermissionsReady(
+  prepare: SafeDeployPrepareResponse,
+): boolean {
+  return (
+    prepare.success &&
+    !prepare.userOpHashToSign &&
+    prepare.signingMode !== "typed-data"
+  );
+}
+
+export async function postSafeDeployPrepare(
+  httpClient: DeploySafeAccountConfig["httpClient"],
+  chainId: SupportedChainId,
+  strategyBody: Record<string, unknown> = {},
+): Promise<SafeDeployPrepareResponse> {
+  return (await httpClient.post(
+    `${ENDPOINTS.SAFE_DEPLOY}?chainId=${chainId}`,
+    strategyBody,
+  )) as SafeDeployPrepareResponse;
+}
 
 const signNestedSafeDeployTypedData = async (
   owner: WalletClient,
@@ -353,18 +375,15 @@ export const deploySafeAccount = async (
     // to sign. Callers that want the conservative default pass it explicitly.
     const strategyBody = strategy ? { strategy } : {};
     // Step 1: Call backend to get userOpHashToSign
-    const prepareResponse = (await httpClient.post(
-      `${ENDPOINTS.SAFE_DEPLOY}?chainId=${chainId}`,
-      strategyBody
-    )) as SafeDeployPrepareResponse;
+    const prepareResponse = await postSafeDeployPrepare(
+      httpClient,
+      chainId,
+      strategyBody,
+    );
 
     console.log("prepareResponse", prepareResponse);
 
-    if (
-      prepareResponse.success &&
-      !prepareResponse.userOpHashToSign &&
-      prepareResponse.signingMode !== "typed-data"
-    ) {
+    if (isSafeDeployPermissionsReady(prepareResponse)) {
       return {
         safeAddress: prepareResponse.safeAddress || "0x",
         txHash: "0x0",

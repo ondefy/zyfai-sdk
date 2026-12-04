@@ -1,5 +1,21 @@
 # @zyfai/sdk
 
+## 1.10.0
+
+### Minor Changes
+
+- [#120](https://github.com/ondefy/zyfai-sdk/pull/120) [`c8e253b`](https://github.com/ondefy/zyfai-sdk/commit/c8e253ba12287d10898cdfb98a34565f16fa3d9f) Thanks [@joepegler](https://github.com/joepegler)! - Expose a serializable nested deposit proposal reference and exact resume method; never match a prior deposit by amount.
+
+- [#122](https://github.com/ondefy/zyfai-sdk/pull/122) [`2581a8b`](https://github.com/ondefy/zyfai-sdk/commit/2581a8beb387432c005cb2a60aaceea5f9512dd9) Thanks [@joepegler](https://github.com/joepegler)! - Add `getNestedSafeOnboardingStatus` and nested onboarding helpers for parent Safe deploy, session, and portfolio state. Session readiness uses per-chain safe-deploy state, not only the account-level session flag.
+
+### Patch Changes
+
+- [#119](https://github.com/ondefy/zyfai-sdk/pull/119) [`2693a76`](https://github.com/ondefy/zyfai-sdk/commit/2693a76a772332d0158a0a4e0075e04aded94e35) Thanks [@joepegler](https://github.com/joepegler)! - Refresh signing clients when the connector or chain changes and reject mismatched authenticated write addresses.
+
+- [#118](https://github.com/ondefy/zyfai-sdk/pull/118) [`520a740`](https://github.com/ondefy/zyfai-sdk/commit/520a740955f0f9b8bc0c7415a3ee59940fa4e227) Thanks [@joepegler](https://github.com/joepegler)! - Check nested session permissions and register the requested chain independently of the login session flag.
+
+- [#117](https://github.com/ondefy/zyfai-sdk/pull/117) [`a44e3f9`](https://github.com/ondefy/zyfai-sdk/commit/a44e3f9f28077ba3b78154aa78e9aa25a4d43b1e) Thanks [@joepegler](https://github.com/joepegler)! - Resolve the backend-assigned child after onboarding an unregistered parent Safe on its first direct deposit.
+
 ## 1.9.2
 
 ### Patch Changes

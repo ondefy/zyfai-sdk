@@ -10,9 +10,11 @@
  * 1. Construct {@link ZyfaiSDK} with your partner API key.
  * 2. {@link ZyfaiSDK.connectAccount} (SIWE) for user-scoped execution calls.
  * 3. {@link ZyfaiSDK.sendDeposit} then {@link ZyfaiSDK.waitForDepositPosition} for funding.
- *    A collateral the wallet already holds is transferred. Any other token is swapped in.
+ *    For Safe treasuries, use direct collateral deposits with onSafeProposal and
+ *    {@link ZyfaiSDK.resumeNestedSafeDeposit} for exact proposal recovery.
  *
- * Pass the user's **EOA** as `userAddress` on execution methods, never the Safe.
+ * Pass the authenticated address returned by connectAccount: an EOA or the parent Safe.
+ * Do not pass the Zyfai child Safe in place of its owner.
  * Deposit amounts use **least units** (USDC/EURC: 6 decimals, WETH: 18).
  *
  * Secondary exports: {@link createBankrProvider}, chain helpers, environment URL
@@ -49,6 +51,13 @@ export {
 } from "./config/chains";
 
 export { getManagedAssets } from "./config/managed-assets";
+
+export {
+  deriveNestedSafeOnboardingStep,
+  buildNestedSafeOnboardingStatus,
+  portfolioHasWithdrawableBalance,
+  type NestedSafeOnboardingFlags,
+} from "./utils/nested-safe-onboarding";
 
 /** Direct transfer, same-chain ETH wrap, or Relay swap. */
 export {
@@ -115,6 +124,7 @@ export type {
   DepositResponse,
   FirstPermitDepositStatus,
   SendDepositParams,
+  NestedSafeDepositReference,
   SwapDepositParams,
   SwapDepositQuote,
   SwapDepositOrder,
@@ -227,6 +237,9 @@ export type {
   PortfolioByChain,
   PortfolioDetailed,
   PortfolioDetailedResponse,
+  NestedSafeOnboardingStep,
+  NestedSafeOnboardingStatus,
+  NestedSafeOnboardingStatusResponse,
   AsyncWithdrawal,
   AsyncWithdrawalStatus,
   staleBalances,

@@ -275,6 +275,31 @@ export interface SmartWalletResponse {
   isOwner: boolean;
 }
 
+/** Next nested-parent action after wallet connect (integrator-owned). */
+export type NestedSafeOnboardingStep =
+  | "deploy"
+  | "register"
+  | "deposit"
+  | "withdraw"
+  | "ready";
+
+export interface NestedSafeOnboardingStatus {
+  isNestedOwner: boolean;
+  childRegistered: boolean;
+  childDeployed: boolean;
+  sessionActive: boolean;
+  hasPortfolioBalance: boolean;
+  suggestedStep: NestedSafeOnboardingStep;
+  child: SmartWalletResponse | null;
+}
+
+export interface NestedSafeOnboardingStatusResponse {
+  success: boolean;
+  userAddress: string;
+  chainId: number;
+  status: NestedSafeOnboardingStatus;
+}
+
 export interface Protocol {
   id: string;
   name: string;
@@ -913,7 +938,20 @@ export interface SwapDepositOrder {
  * `sendDeposit` input. Omit `spendToken` to deposit `asset` directly on `chainId`.
  * Set `spendToken` when the wallet holds a different token or chain.
  */
+/** Serializable identity of a submitted nested Safe deposit. Persist before waiting. */
+export interface NestedSafeDepositReference {
+  userAddress: Address;
+  chainId: SupportedChainId;
+  childSafe: Address;
+  asset: string;
+  amount: string;
+  /** Safe proposal hash or actual transaction hash returned by the connector. */
+  proposalHash: Hex;
+}
+
 export interface SendDepositParams {
+  /** Called after a direct Safe proposal is submitted, before polling its execution. */
+  onSafeProposal?: (reference: NestedSafeDepositReference) => void | Promise<void>;
   userAddress: string;
   /** Chain the collateral should arrive on. */
   chainId: SupportedChainId;

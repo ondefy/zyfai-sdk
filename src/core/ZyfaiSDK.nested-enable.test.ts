@@ -60,6 +60,9 @@ describe("nested Safe deposit enable", () => {
       if (path === ENDPOINTS.DATA_BY_EOA(parent)) {
         return { agent: child, chains: [chainId] };
       }
+      if (path === ENDPOINTS.USER_ME) {
+        return { predeployed: false, smartWallet: null };
+      }
       throw new Error(`Unexpected GET ${path}`);
     });
   });
@@ -113,6 +116,35 @@ describe("nested Safe deposit enable", () => {
     expect(createSessionKey).toHaveBeenCalledWith(parent, chainId);
   });
 
+  it("checks the requested chain before reusing an active account session", async () => {
+    const sdk = makeSdk();
+    Object.assign(sdk, { hasActiveSessionKey: true });
+    const result = await sdk.createSessionKey(parent, chainId);
+    expect(result.alreadyActive).toBe(true);
+    expect(deploySafeAccount).toHaveBeenCalledOnce();
+    expect(deploySafeAccount.mock.calls[0]?.[0].chainId).toBe(chainId);
+    expect(get).not.toHaveBeenCalledWith(ENDPOINTS.SESSION_KEYS_CONFIG);
+  });
+
+  it("onboards a previously unregistered parent before proceeding with the transfer", async () => {
+    const sdk = makeSdk();
+    Object.assign(sdk, {
+      walletClient: { account: { address: parent }, chain: { id: chainId } },
+    });
+    const internal = sdk as unknown as {
+      getSafeAddressFor: () => Promise<Address | null>;
+      ensureNestedOwnerReadyForDeposit: () => Promise<void>;
+      prepareFirstDeposit: () => Promise<void>;
+      walletClient: { account: { address: string }; writeContract: () => Promise<never> };
+    };
+    vi.spyOn(internal, "getSafeAddressFor").mockResolvedValueOnce(null).mockResolvedValue(child as Address);
+    const ready = vi.spyOn(internal, "ensureNestedOwnerReadyForDeposit").mockResolvedValue(undefined);
+    vi.spyOn(internal, "prepareFirstDeposit").mockRejectedValue(new Error("reached post-onboarding setup"));
+    await expect(sdk.sendDeposit(parent, chainId, "1000000000", "USDC"))
+      .rejects.toThrow("reached post-onboarding setup");
+    expect(ready).toHaveBeenCalledWith(parent, chainId, undefined);
+  });
+
   it("still deploys and creates a session when the child is not on chain", async () => {
     chain.childDeployed = false;
     const sdk = makeSdk();
@@ -124,8 +156,11 @@ describe("nested Safe deposit enable", () => {
       sessionKeyCreated: true,
     });
 
+    const createSessionKey = vi.spyOn(sdk, "createSessionKey")
+      .mockResolvedValue({ success: true, userId: "user" });
     await ready(sdk, true);
 
-    expect(deploySafe).toHaveBeenCalledWith(parent, chainId, undefined, true);
+    expect(deploySafe).toHaveBeenCalledWith(parent, chainId, undefined, false);
+    expect(createSessionKey).toHaveBeenCalledWith(parent, chainId);
   });
 });
