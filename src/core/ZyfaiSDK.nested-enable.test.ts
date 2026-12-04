@@ -60,6 +60,9 @@ describe("nested Safe deposit enable", () => {
       if (path === ENDPOINTS.DATA_BY_EOA(parent)) {
         return { agent: child, chains: [chainId] };
       }
+      if (path === ENDPOINTS.USER_ME) {
+        return { predeployed: false, smartWallet: null };
+      }
       throw new Error(`Unexpected GET ${path}`);
     });
   });
