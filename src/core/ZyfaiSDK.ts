@@ -1446,11 +1446,24 @@ export class ZyfaiSDK {
       strategy,
     });
 
+    // The backend session record is account-wide. The deployment call above
+    // verifies/completes permissions on this particular chain before reuse.
+    if (this.hasActiveSessionKey) {
+      return {
+        success: true,
+        userId: this.authenticatedUserId,
+        message: "Intent session permissions ready on requested chain",
+        alreadyActive: true,
+      };
+    }
     const activation = await this.httpClient.post<AddSessionKeyResponse>(
       ENDPOINTS.SESSION_KEYS_ADD,
       { chainId },
     );
 
+    if (!activation?.isActive || !activation?.isEnabled) {
+      throw new Error("Intent session is not active and enabled on the requested chain");
+    }
     this.hasActiveSessionKey = true;
 
     return {
@@ -1512,7 +1525,9 @@ export class ZyfaiSDK {
       ? await isSafeDeployed(childAddress, chainConfig.publicClient)
       : false;
     if (!childDeployed) {
-      await this.deploySafe(userAddress, chainId, strategy, true);
+      const deployment = await this.deploySafe(userAddress, chainId, strategy, false);
+      if (!deployment.success) throw new Error("Nested Safe deployment failed");
+      await this.createSessionKey(userAddress, chainId);
       return;
     }
 
@@ -1979,6 +1994,14 @@ export class ZyfaiSDK {
         };
       }
 
+      // Contract-owner permissions are chain-specific. Do not short circuit
+      // based on an account-level flag or fetch the legacy EOA configuration.
+      const nestedChain = getChainConfig(chainId, this.rpcUrls);
+      if (await getAccountType(userAddress as Address, nestedChain.publicClient) === "Safe") {
+        await assertParentSafeDeployedOnChain(userAddress as Address, nestedChain.publicClient, chainId);
+        return this.registerNestedIntentSessionKey(userAddress, chainId);
+      }
+
       // Check if user already has an active session key (from login response)
       // This avoids unnecessary signing and API calls
       if (this.hasActiveSessionKey) {
@@ -2031,12 +2054,8 @@ export class ZyfaiSDK {
         chainConfig.publicClient,
       );
 
-      if (accountType === "Safe") {
-        return this.registerNestedIntentSessionKey(
-          userAddress,
-          chainId,
-          undefined,
-        );
+      if (accountType !== "EOA") {
+        throw new Error("Unable to establish EOA session account type");
       }
 
       const signingParams: SigningParams = {
