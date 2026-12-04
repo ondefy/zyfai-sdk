@@ -1158,19 +1158,23 @@ export class ZyfaiSDK {
       this.sessionEoa &&
       this.httpClient.hasAuthToken() &&
       this.authenticatedUserId !== null &&
-      isAddressEqual(resolvedAddress, this.sessionEoa)
+      isAddressEqual(resolvedAddress, this.sessionEoa) &&
+      this.currentChainId === chainId &&
+      (account === this.currentProvider || account === this.walletClient)
     ) {
       this.currentChainId = chainId;
       return resolvedAddress;
     }
 
     if (this.connectAccountInFlight) {
-      return this.connectAccountInFlight;
+      throw new Error("Wallet connection already in progress; retry after it completes");
     }
 
   const connect = (async (): Promise<Address> => {
     // Reset authentication when connecting a new account
     this.authenticatedUserId = null;
+    this.hasActiveSessionKey = false;
+    this.signer = null;
     this.isPredeployed = false;
     this.predeployedResolved = false;
     this.connectedSmartWallet = null;
@@ -1250,6 +1254,9 @@ export class ZyfaiSDK {
             });
 
         connectedAddress = getAddress(resolvedAddress);
+        if (provider.chain?.id !== undefined && provider.chain.id !== chainId) {
+          throw new Error(`Wallet client chain ${provider.chain.id} does not match requested chain ${chainId}`);
+        }
         this.currentProvider = null; // No event support for viem clients
         this.currentChainId = chainId; // Store chain ID for consistency
       } else if (provider.request) {
@@ -1287,6 +1294,13 @@ export class ZyfaiSDK {
         }
 
         connectedAddress = getAddress(accountAddress);
+        if (!isAddressEqual(connectedAddress, resolvedAddress)) {
+          throw new Error("Wallet account changed during connection; reconnect");
+        }
+        const providerChain = await eip1193.request({ method: "eth_chainId" });
+        if (Number(providerChain) !== chainId) {
+          throw new Error(`Wallet is on chain ${providerChain}; switch to chain ${chainId} before connecting`);
+        }
         this.walletClient = createWalletClient({
           account: connectedAddress,
           chain: chainConfig.chain,
@@ -1392,6 +1406,13 @@ export class ZyfaiSDK {
    * True when userAddress is the signer, wallet client, or agent session EOA.
    * @private
    */
+  private assertConnectedUser(userAddress: string): void {
+    if (!this.isConnectedUser(userAddress) ||
+        (this.sessionEoa && !isAddressEqual(getAddress(userAddress), this.sessionEoa))) {
+      throw new Error("userAddress does not match the authenticated wallet");
+    }
+  }
+
   private isConnectedUser(userAddress: string): boolean {
     const connected =
       this.signer?.address ??
@@ -1706,6 +1727,7 @@ export class ZyfaiSDK {
 
       // Ensure user is authenticated (required for safe-deploy endpoint)
       await this.authenticateUser();
+      this.assertConnectedUser(userAddress);
       this.warnPredeployedOnboardingMethod("deploySafe");
 
       // Predeployed (pool) wallets are already deployed with the agent session
@@ -1936,6 +1958,7 @@ export class ZyfaiSDK {
       // Authenticate to ensure user exists and JWT token is available
       // This also stores the userId and hasActiveSessionKey from the login response
       await this.authenticateUser();
+      this.assertConnectedUser(userAddress);
       this.warnPredeployedOnboardingMethod("createSessionKey");
 
       // Get userId from authentication (stored during login)
@@ -2725,6 +2748,11 @@ export class ZyfaiSDK {
         );
       } else {
         await this.authenticateUser();
+      }
+
+      this.assertConnectedUser(userAddress);
+      if (!this.signer && walletClient.chain?.id !== chainId) {
+        throw new Error("Switch the connected wallet to the deposit chain and reconnect");
       }
 
       // Get Safe address (predeployed wallets use the backend-assigned
@@ -4659,6 +4687,7 @@ export class ZyfaiSDK {
 
       // Ensure SIWE auth token is present
       await this.authenticateUser();
+      this.assertConnectedUser(userAddress);
 
       await this.assertAsyncRedemptionSlotFree(
         userAddress,
