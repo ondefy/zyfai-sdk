@@ -198,6 +198,8 @@ import {
   getAccountType,
   isSafeDeployed,
   isOwnableValidatorOwner,
+  isSafeDeployPermissionsReady,
+  postSafeDeployPrepare,
   signSessionKey,
   type SigningParams,
 } from "../utils/safe-account";
@@ -1429,6 +1431,18 @@ export class ZyfaiSDK {
    * (install or emissary enable), then register with chainId only.
    * @private
    */
+  /**
+   * Read-only probe for nested owners: on-chain session permissions on `chainId`.
+   * Mirrors the early-return branch in {@link deploySafeAccount} without signing.
+   * @private
+   */
+  private async isNestedChainSessionPermissionsReady(
+    chainId: SupportedChainId,
+  ): Promise<boolean> {
+    const prepare = await postSafeDeployPrepare(this.httpClient, chainId);
+    return isSafeDeployPermissionsReady(prepare);
+  }
+
   private async registerNestedIntentSessionKey(
     userAddress: string,
     chainId: SupportedChainId,
@@ -1705,7 +1719,8 @@ export class ZyfaiSDK {
    * @group Deposits and withdrawals
    *
    * @remarks Combines child resolution ({@link ZyfaiSDK.getSmartWalletAddress}),
-   * session state ({@link ZyfaiSDK.getUserDetails}), and portfolio balances
+   * session state (account registration plus per-chain safe-deploy readiness),
+   * and portfolio balances
    * ({@link ZyfaiSDK.getPortfolio}). Wallet connect remains integrator-side.
    *
    * @param userAddress - Parent Safe address from {@link ZyfaiSDK.connectAccount}
@@ -1744,13 +1759,25 @@ export class ZyfaiSDK {
       }
     }
 
-    let sessionActive = false;
+    let accountSessionRegistered = false;
     try {
       const details = await this.getUserDetails("USDC");
-      sessionActive = Boolean(details.hasActiveSessionKey);
+      accountSessionRegistered = Boolean(details.hasActiveSessionKey);
     } catch {
       // Login or profile fetch can fail before first deploy; treat as inactive.
     }
+
+    let chainSessionReady = false;
+    if (isNestedOwner && childDeployed) {
+      try {
+        chainSessionReady =
+          await this.isNestedChainSessionPermissionsReady(chainId);
+      } catch {
+        // safe-deploy can fail before the child is fully registered; treat as inactive.
+      }
+    }
+
+    const sessionActive = chainSessionReady && accountSessionRegistered;
 
     let hasPortfolioBalance = false;
     if (childRegistered) {

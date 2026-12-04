@@ -1,7 +1,10 @@
 import { describe, expect, it } from "vitest";
 import { base } from "viem/chains";
 import type { Address, Hex, PublicClient, WalletClient } from "viem";
-import { deploySafeAccount } from "./safe-account";
+import {
+  deploySafeAccount,
+  isSafeDeployPermissionsReady,
+} from "./safe-account";
 
 const PARENT_SAFE = "0x42f686C6F8E1827b578f27e4b7b279D1E0FbB3bB" as Address;
 const OWNER_EOA = "0xa8Cbc8243E4E3162A810f54D9F7E98A4D5c4f0b1" as Address;
@@ -27,6 +30,31 @@ function harness(ownerCode: Hex) {
   } as unknown as WalletClient;
   return { posted, httpClient, publicClient, owner };
 }
+
+describe("isSafeDeployPermissionsReady", () => {
+  it("returns true only when safe-deploy needs no owner signature", () => {
+    expect(
+      isSafeDeployPermissionsReady({
+        success: true,
+        status: "deployed",
+      }),
+    ).toBe(true);
+    expect(
+      isSafeDeployPermissionsReady({
+        success: false,
+        status: "pending",
+        userOpHashToSign: USER_OP_HASH,
+      }),
+    ).toBe(false);
+    expect(
+      isSafeDeployPermissionsReady({
+        success: false,
+        status: "pending",
+        signingMode: "typed-data",
+      }),
+    ).toBe(false);
+  });
+});
 
 describe("deploySafeAccount signature envelope", () => {
   it("wraps the signature as a Safe contract signature when the owner is a contract", async () => {
