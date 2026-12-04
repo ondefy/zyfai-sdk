@@ -137,6 +137,7 @@ import type {
   VolumeAssetType,
   HistoryAssetType,
   SendDepositParams,
+  NestedSafeDepositReference,
   SwapDepositParams,
   SwapDepositQuote,
   SwapDepositOrder,
@@ -200,11 +201,8 @@ import {
   type SigningParams,
 } from "../utils/safe-account";
 import {
-  NESTED_SAFE_RESUME_WINDOW_MS,
   assertParentSafeDeployedOnChain,
-  findSafeTransferByHash,
-  findSafeTransferProposal,
-  waitForSafeTransferExecution,
+  waitForExactSafeDepositExecution,
 } from "../utils/nested-safe-deposit";
 import {
   toInternalStrategy,
@@ -2672,8 +2670,9 @@ export class ZyfaiSDK {
     amount: string,
     asset: string,
     strategy?: Strategy,
+    onSafeProposal?: (reference: NestedSafeDepositReference) => void | Promise<void>,
   ): Promise<DepositResponse> {
-    return this.sendCollateralDeposit(userAddress, chainId, amount, asset, strategy, true);
+    return this.sendCollateralDeposit(userAddress, chainId, amount, asset, strategy, true, onSafeProposal);
   }
 
   private async sendCollateralDeposit(
@@ -2683,6 +2682,7 @@ export class ZyfaiSDK {
     asset: string,
     strategy: Strategy | undefined,
     allowPermit: boolean,
+    onSafeProposal?: (reference: NestedSafeDepositReference) => void | Promise<void>,
   ): Promise<DepositResponse> {
     try {
       if (!userAddress) {
@@ -2872,48 +2872,37 @@ export class ZyfaiSDK {
       }
 
       if (ownerType === "Safe") {
-        // A call that timed out waiting for co-signers is resumed by calling again.
-        // Adopt the transfer already proposed instead of proposing a second one.
-        const since = new Date(Date.now() - NESTED_SAFE_RESUME_WINDOW_MS);
-        const inFlight = await findSafeTransferProposal({
-          parentSafe: userAddress as Address,
+        // A new deposit is always a new proposal. Never infer identity from amount.
+        const proposed = await walletClient.writeContract({
+          address: token as Address,
+          abi: erc20TransferWriteAbi(assetSymbol),
+          functionName: "transfer",
+          args: [safeAddress, amountBigInt],
+          chain: chainConfig.chain,
+          account: walletClient.account!,
+        });
+        const reference: NestedSafeDepositReference = {
+          userAddress: getAddress(userAddress as Address),
+          chainId,
+          amount,
+          asset: assetSymbol,
+          childSafe: safeAddress,
+          proposalHash: proposed,
+        };
+        try {
+          await onSafeProposal?.(reference);
+        } catch (error) {
+          throw new Error(`Safe proposal ${proposed} was submitted; persist its reference and resumeNestedSafeDeposit instead of sending again: ${thrownMessage(error)}`);
+        }
+        const executedHash = await waitForExactSafeDepositExecution({
+          parentSafe: reference.userAddress,
           childSafe: safeAddress,
           chainId,
           tokenAddress: token as Address,
           amount: amountBigInt,
-          since,
+          proposalHash: proposed,
+          publicClient: chainConfig.publicClient,
         });
-
-        let safeTxHash = inFlight?.safeTxHash;
-        if (!inFlight) {
-          const proposed = await walletClient.writeContract({
-            address: token as Address,
-            abi: erc20TransferWriteAbi(assetSymbol),
-            functionName: "transfer",
-            args: [safeAddress, amountBigInt],
-            chain: chainConfig.chain,
-            account: walletClient.account!,
-          });
-          // A Safe wallet returns the safeTxHash of the proposal, not an on-chain
-          // hash. Polling on it is exact; when the service does not know it the
-          // wait falls back to scanning this Safe's transactions.
-          safeTxHash = (
-            await findSafeTransferByHash({ chainId, safeTxHash: proposed })
-          )?.safeTxHash;
-        }
-
-        const executedHash =
-          inFlight?.isExecuted && inFlight.transactionHash
-            ? inFlight.transactionHash
-            : await waitForSafeTransferExecution({
-                parentSafe: userAddress as Address,
-                childSafe: safeAddress,
-                chainId,
-                tokenAddress: token as Address,
-                amount: amountBigInt,
-                safeTxHash,
-                since,
-              });
 
         const registration = await this.registerDeposit(
           chainId,
@@ -3171,6 +3160,35 @@ export class ZyfaiSDK {
       asset,
       strategy,
     );
+  }
+
+  /**
+   * Resume one specific parent Safe deposit without proposing another transfer.
+   * Persist the reference supplied by sendDeposit's onSafeProposal callback.
+   *
+   * @group Deposits and withdrawals
+   */
+  async resumeNestedSafeDeposit(reference: NestedSafeDepositReference): Promise<DepositResponse> {
+    const { userAddress, chainId, childSafe, proposalHash, asset, amount } = reference;
+    if (!isSupportedChain(chainId)) throw new Error("Unsupported deposit chain");
+    if (!/^0x[0-9a-fA-F]{64}$/.test(proposalHash)) throw new Error("Invalid proposal hash");
+    await this.authenticateUser();
+    if (!this.isConnectedUser(userAddress) || (this.sessionEoa && !isAddressEqual(this.sessionEoa, userAddress))) {
+      throw new Error("Deposit reference does not match the authenticated parent");
+    }
+    await this.hydrateSessionWallet();
+    const resolved = await this.getSafeAddressFor(userAddress, chainId);
+    if (!resolved || !isAddressEqual(resolved, childSafe)) throw new Error("Deposit reference does not match the registered child");
+    const symbol = resolveAssetSymbol(asset);
+    if (!getAssetChainIds(symbol).includes(chainId) || BigInt(amount) <= 0n) throw new Error("Invalid deposit asset or amount");
+    const config = getChainConfig(chainId, this.rpcUrls);
+    const token = getDefaultTokenAddress(chainId, symbol);
+    const txHash = await waitForExactSafeDepositExecution({
+      parentSafe: userAddress, childSafe, chainId, tokenAddress: token as Address,
+      amount: BigInt(amount), proposalHash, publicClient: config.publicClient,
+    });
+    const registration = await this.registerDeposit(chainId, txHash, amount, token);
+    return { success: true, txHash, smartWallet: childSafe, amount, route: "direct", registration };
   }
 
   /**
@@ -3464,6 +3482,7 @@ export class ZyfaiSDK {
           params.amount,
           route.asset,
           params.strategy,
+          params.onSafeProposal,
         );
       }
       if (route.kind === "wrap") {
@@ -4226,7 +4245,7 @@ export class ZyfaiSDK {
       throw new Error(
         `On-chain deposit succeeded (tx=${txHash}) but backend registration failed: ` +
           `${(logError as Error).message}. ` +
-          `Call connectAccount() then logDeposit(${chainId}, "${txHash}", "${amount}") to retry.`,
+          `Call connectAccount() then logDeposit(${chainId}, "${txHash}", "${amount}", "${tokenAddress}") to retry.`,
       );
     }
 

@@ -79,29 +79,19 @@ const sdk = new ZyfaiSDK("your-api-key");
 
 ### Connect Account
 
-The SDK accepts either a private key or a modern wallet provider. **The SDK automatically authenticates the user via SIWE (Sign-In with Ethereum) when connecting.**
+Connect the customer's existing wallet provider. The SDK performs SIWE authentication automatically.
 
 ```typescript
-// Option 1: With private key (chainId required)
-await sdk.connectAccount("0x...", 8453);
-
-// Option 2: With wallet provider (chainId optional - uses provider's chain)
 const provider = await connector.getProvider();
-await sdk.connectAccount(provider); // SDK detects chain from provider
-
-// Option 3: With EIP-1193 provider
-const provider = window.ethereum; // Client passes this from their frontend
-await sdk.connectAccount(provider); // Automatically uses provider's current chain
-
-// Now call methods with explicit user addresses
-const userAddress = "0xUser...";
-await sdk.deploySafe(userAddress, 8453);
+const chainId = 8453; // match the connected wallet
+const userAddress = await sdk.connectAccount(provider, chainId);
 ```
 
-**Note:**
-
-- When using a wallet provider, the SDK automatically detects the chain from the provider. You can optionally specify `chainId` to override.
-- The SDK automatically performs SIWE authentication when connecting, so you don't need to call any additional authentication methods.
+Wait for authentication before enabling deposit or withdrawal actions. For an existing
+Safe treasury, the returned address must be the parent Safe, not an individual owner
+or the Zyfai child. See the [nested Safe integration guide](https://docs.zyf.ai/docs/sdk/nested-safe-deposit).
+Backend-owned EOA agents can use a private-key input; see the
+[agent quickstart](https://docs.zyf.ai/docs/sdk/agent-quickstart).
 
 ### Disconnect Account
 
@@ -262,8 +252,7 @@ Connect account for signing transactions and authenticate via SIWE. Accepts eith
 
 - `account`: Private key string or wallet provider object (EIP-1193 provider, viem WalletClient, etc.)
 - `chainId`: Target chain ID
-  - **Required** for private key
-  - **Optional** for wallet providers (auto-detects from provider)
+  - Pass explicitly to match the connected wallet network.
   - Default: 8453 (Base)
 
 **Returns:** Connected wallet address
@@ -277,20 +266,43 @@ Connect account for signing transactions and authenticate via SIWE. Accepts eith
 **Examples:**
 
 ```typescript
-// With private key (chainId required)
-await sdk.connectAccount("0x...", 8453);
-
-// With wallet provider (chainId optional)
 const provider = await connector.getProvider();
-await sdk.connectAccount(provider); // Uses provider's current chain
+const userAddress = await sdk.connectAccount(provider, chainId);
 ```
 
-**Nested Safe owners:** connect the parent Safe with WalletConnect or the Safe App, then pass
-that parent address (not an owner EOA) as `userAddress` on `sendDeposit`. Use a `chainId` where
-the Safe is deployed. The SDK asks the parent to sign the execution API EIP-712 deploy payload,
-registers the session with `{ chainId }` only, and proposes an ERC-20 `transfer` from the parent.
-The SDK polls Safe Transaction Service and registers the on-chain hash when execution completes.
-Other owners confirm in the Safe UI when the threshold is above 1.
+**Nested Safe owners:** use the parent Safe's WalletConnect or Safe App provider.
+Pass the authenticated parent address and its deployed chain to the SDK.
+`sendDeposit` handles child account setup and authorisation; owners confirm in Safe{Wallet}.
+Use the object form for direct deposits to capture an exact proposal reference:
+
+```typescript
+const sent = await sdk.sendDeposit({
+  userAddress,
+  chainId,
+  amount: "100000000",
+  asset: "USDC",
+  onSafeProposal: async (reference) => {
+    await savePendingProposal(reference); // your app's durable, operation-scoped storage
+  },
+});
+await saveDepositId(sent.registration.id); // your app's storage
+await sdk.waitForDepositCredit(sent.registration.id, chainId);
+await sdk.waitForDepositPosition(sent.registration.id, chainId);
+```
+
+If interrupted after submission, reconnect the same parent and call
+`sdk.resumeNestedSafeDeposit(reference)` with the stored reference. A new
+`sendDeposit` starts a new proposal; equal amounts do not identify a retry.
+If no reference was captured, reconcile the Safe transaction queue before retrying.
+
+Withdraw with `withdrawFunds(userAddress, chainId, amount, asset)` and persist its
+lifecycle ID. Use `getWithdrawStatus`, `waitForWithdrawSettlement` and
+`waitForWithdrawComplete` rather than submitting again. The standard payout
+returns to the authenticated parent Safe.
+
+See the [nested Safe integration guide](https://docs.zyf.ai/docs/sdk/nested-safe-deposit)
+for the recommended frontend flow. Do not manage child deployment, session signing,
+or individual owner keys in your application.
 
 ##### `disconnectAccount(): Promise<void>`
 
@@ -334,7 +346,7 @@ Get the Smart Wallet (Safe) address for a user.
 
 ##### `deploySafe(userAddress: string, chainId: SupportedChainId, strategy?: Strategy): Promise<DeploySafeResponse>`
 
-> Not needed for a predeployed (pool) wallet: `sendDeposit()` deploys the Safe and enables the agent session on first deposit, and this method warns when called for one. Required for an owner that is not predeployed — a contract owner such as a nested Safe, or a legacy self-deployed wallet — where `sendDeposit()` calls it internally.
+> Advanced/legacy method. New partner integrations should call `sendDeposit()`, which orchestrates account setup. Do not call this method as a separate step for a parent Safe.
 
 Deploy a Safe smart wallet for a user. **Deployment is handled by the backend API**, which manages all RPC calls and bundler interactions. This avoids rate limiting issues.
 
@@ -467,7 +479,7 @@ Session keys enable delegated transaction execution without exposing the main pr
 
 #### Simple Usage
 
-> Not needed for a predeployed (pool) wallet: its agent session is already enabled on-chain, `sendDeposit()` records it after the first deposit, and this method warns when called for one. Required for an owner that is not predeployed — a contract owner such as a nested Safe, or a legacy self-deployed wallet — where `sendDeposit()` calls it internally.
+> Advanced/legacy method. New partner integrations should let `sendDeposit()` establish session readiness. The explicit example below is for legacy EOA integrations, not Safe treasury frontends.
 
 The SDK automatically fetches optimal session configuration from Zyfai API:
 
@@ -697,14 +709,14 @@ if (result.success) {
 - The SDK authenticates via SIWE before calling the withdrawal endpoints
 - Withdrawals are processed asynchronously - the `txHash` may not be immediately available
 - Check the `message` field for the withdrawal status
-- Use `getHistory()` to track the withdrawal transaction once it's processed
+- Persist the withdrawal lifecycle ID and poll `getWithdrawStatus()` or `waitForWithdrawComplete()`. Do not submit a second withdrawal to check status.
 
 **Delayed withdrawals (`yieldmaxxing` strategy)**
 
 Positions held in protocols with asynchronous withdrawals (Ipor, Superform)
 cannot be exited on demand. For those the backend sends the immediately
 available portion straight away, then queues a redemption for the rest and
-forwards the funds to the EOA once the protocol releases them — roughly a day
+forwards the funds to the authenticated owner (EOA or parent Safe) once the protocol releases them — roughly a day
 on Ipor, three on Superform.
 
 The user has nothing else to call, but `withdrawFunds` returns as soon as the
@@ -869,7 +881,7 @@ is the most common mistake:
 An in-flight amount is **no longer withdrawable**. A `withdrawFunds` call only
 reaches positions in the current snapshot and idle Safe balances, and the
 in-flight amount is in neither — calling it again will not pull those funds out
-any faster, nor will it fail with an error. They land on the user's EOA on
+any faster, nor will it fail with an error. They land on the authenticated owner's address on
 their own once the protocol releases them, so the right UI is to show them as
 pending with their `estimatedClaimAt`, never to offer them for withdrawal.
 
