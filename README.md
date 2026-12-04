@@ -292,6 +292,13 @@ registers the session with `{ chainId }` only, and proposes an ERC-20 `transfer`
 The SDK polls Safe Transaction Service and registers the on-chain hash when execution completes.
 Other owners confirm in the Safe UI when the threshold is above 1.
 
+For nested direct deposits, pass the object form of `sendDeposit` with
+`onSafeProposal: (reference) => persist(reference)`. Persist the complete reference
+in the partner application's durable storage before awaiting execution. When a
+proposal is pending or registration failed, reconnect the same parent and call
+`sdk.resumeNestedSafeDeposit(reference)`. A new `sendDeposit` always starts
+a new transfer; equal amounts are not an idempotency key.
+
 ##### `disconnectAccount(): Promise<void>`
 
 Disconnect account and clear all authentication state.
