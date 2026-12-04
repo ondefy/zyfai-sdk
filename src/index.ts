@@ -115,6 +115,7 @@ export type {
   DepositResponse,
   FirstPermitDepositStatus,
   SendDepositParams,
+  NestedSafeDepositReference,
   SwapDepositParams,
   SwapDepositQuote,
   SwapDepositOrder,
