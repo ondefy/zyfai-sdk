@@ -68,6 +68,8 @@ export {
 /** Shared constants (history windows, deposit polling defaults). */
 export {
   ALLOWED_HISTORY_DAYS,
+  OWNER_SIGNED_PAYMASTER_CONTEXT,
+  PIMLICO_SPONSORSHIP_VALID_FOR_SECONDS,
   type AllowedHistoryDays,
   type DailyApyHistoryPeriod,
 } from "./config/constants";

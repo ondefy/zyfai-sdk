@@ -5,6 +5,17 @@
 import type { SupportedChainId } from "./chains";
 
 /**
+ * Pimlico verifying-paymaster sponsorship validity for owner-signed setup userOps.
+ * Default Pimlico validity is 10 minutes; multisig partners need longer (see Pimlico
+ * `paymasterContext.validForSeconds`).
+ */
+export const PIMLICO_SPONSORSHIP_VALID_FOR_SECONDS = 60 * 60;
+
+export const OWNER_SIGNED_PAYMASTER_CONTEXT = {
+  validForSeconds: PIMLICO_SPONSORSHIP_VALID_FOR_SECONDS,
+} as const;
+
+/**
  * Zyfi performance fee rate applied to unrealised (`current`) earnings.
  * Pending fee = current × ZYFI_FEE_RATE; user-keep = current × (1 - rate).
  */
