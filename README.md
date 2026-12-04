@@ -271,9 +271,12 @@ const userAddress = await sdk.connectAccount(provider, chainId);
 ```
 
 **Nested Safe owners:** use the parent Safe's WalletConnect or Safe App provider.
-Pass the authenticated parent address and its deployed chain to the SDK.
-`sendDeposit` handles child account setup and authorisation; owners confirm in Safe{Wallet}.
-Use the object form for direct deposits to capture an exact proposal reference:
+Pass the authenticated parent address and its deployed chain to the SDK. After
+`connectAccount`, call `getNestedSafeOnboardingStatus(parent, chainId)` to see
+which step is next (`deploy`, `deposit`, or `withdraw`). When `suggestedStep` is
+`deploy`, call `deploySafe` (nested owners get session registration in that path).
+Then fund with `sendDeposit`; owners confirm transfers in Safe{Wallet}. Use the
+object form for direct deposits to capture an exact proposal reference:
 
 ```typescript
 const sent = await sdk.sendDeposit({
@@ -301,8 +304,9 @@ lifecycle ID. Use `getWithdrawStatus`, `waitForWithdrawSettlement` and
 returns to the authenticated parent Safe.
 
 See the [nested Safe integration guide](https://docs.zyf.ai/docs/sdk/nested-safe-deposit)
-for the recommended frontend flow. Do not manage child deployment, session signing,
-or individual owner keys in your application.
+and [getNestedSafeOnboardingStatus](https://docs.zyf.ai/docs/sdk/api/get-nested-safe-onboarding-status)
+for the recommended frontend flow. Use the SDK for deploy, deposit, and withdraw;
+do not derive child addresses locally or ask customers to connect the child Safe.
 
 ##### `disconnectAccount(): Promise<void>`
 
@@ -344,9 +348,39 @@ Get the Smart Wallet (Safe) address for a user.
 }
 ```
 
+##### `getNestedSafeOnboardingStatus(userAddress: string, chainId: SupportedChainId): Promise<NestedSafeOnboardingStatusResponse>`
+
+Nested-parent onboarding snapshot after SIWE. Requires `connectAccount()` with the parent Safe.
+
+**Parameters:**
+
+- `userAddress`: Parent Safe address from `connectAccount`
+- `chainId`: Target chain ID (session readiness is per chain)
+
+**Returns:**
+
+```typescript
+{
+  success: boolean;
+  userAddress: string;
+  chainId: number;
+  status: {
+    isNestedOwner: boolean;
+    childRegistered: boolean;
+    childDeployed: boolean;
+    sessionActive: boolean;
+    hasPortfolioBalance: boolean;
+    suggestedStep: "deploy" | "deposit" | "withdraw" | "ready";
+    child: SmartWalletResponse | null;
+  };
+}
+```
+
+Gate treasury UI on `status.suggestedStep`. Docs: [nested Safe guide](https://docs.zyf.ai/docs/sdk/nested-safe-deposit), [API reference](https://docs.zyf.ai/docs/sdk/api/get-nested-safe-onboarding-status).
+
 ##### `deploySafe(userAddress: string, chainId: SupportedChainId, strategy?: Strategy): Promise<DeploySafeResponse>`
 
-> Advanced/legacy method. New partner integrations should call `sendDeposit()`, which orchestrates account setup. Do not call this method as a separate step for a parent Safe.
+> For EOA onboarding, prefer `sendDeposit()`, which orchestrates account setup. **Parent Safe treasuries** call `deploySafe` when `getNestedSafeOnboardingStatus` returns `suggestedStep: "deploy"`.
 
 Deploy a Safe smart wallet for a user. **Deployment is handled by the backend API**, which manages all RPC calls and bundler interactions. This avoids rate limiting issues.
 

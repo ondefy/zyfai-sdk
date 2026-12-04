@@ -1714,17 +1714,45 @@ export class ZyfaiSDK {
   }
 
   /**
-   * Nested-parent onboarding snapshot for a connected parent Safe address.
+   * Return nested-parent onboarding flags and the suggested next treasury step.
    *
    * @group Deposits and withdrawals
    *
-   * @remarks Combines child resolution ({@link ZyfaiSDK.getSmartWalletAddress}),
-   * session state (account registration plus per-chain safe-deploy readiness),
-   * and portfolio balances
+   * @remarks Requires SIWE via {@link ZyfaiSDK.connectAccount}. Combines child
+   * resolution ({@link ZyfaiSDK.getSmartWalletAddress}), account session
+   * registration, per-chain safe-deploy readiness, and portfolio balances
    * ({@link ZyfaiSDK.getPortfolio}). Wallet connect remains integrator-side.
+   *
+   * `status.sessionActive` is scoped to `chainId`: the account may have
+   * `hasActiveSessionKey` while another chain still needs {@link ZyfaiSDK.deploySafe}.
+   * When the child is deployed but the session is inactive on the requested chain,
+   * `status.suggestedStep` is `"deploy"` (call `deploySafe` again).
+   *
+   * `status.suggestedStep` is `"deploy"` when the owner is not a nested Safe, the
+   * child is missing or not deployed, or the session is inactive; `"deposit"` when
+   * the session is ready and there is no withdrawable balance; `"withdraw"` when
+   * the child holds withdrawable funds. The `"ready"` type variant is reserved;
+   * current logic does not return it.
    *
    * @param userAddress - Parent Safe address from {@link ZyfaiSDK.connectAccount}
    * @param chainId - Target chain (deployment and session are per chain)
+   *
+   * @returns Success wrapper with {@link NestedSafeOnboardingStatus} on `status`
+   *
+   * @throws When `userAddress` is empty, `chainId` is unsupported, or
+   * `userAddress` does not match the authenticated wallet
+   *
+   * @see https://docs.zyf.ai/docs/sdk/nested-safe-deposit Nested Safe integration
+   * @see https://docs.zyf.ai/docs/sdk/api/get-nested-safe-onboarding-status API reference
+   *
+   * @example
+   * ```typescript
+   * const parent = await sdk.connectAccount(provider, chainId);
+   * const { status } = await sdk.getNestedSafeOnboardingStatus(parent, chainId);
+   * if (status.suggestedStep === "deploy") {
+   *   await sdk.deploySafe(parent, chainId);
+   * }
+   * ```
    */
   async getNestedSafeOnboardingStatus(
     userAddress: string,
