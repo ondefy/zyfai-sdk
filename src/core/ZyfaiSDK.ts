@@ -2730,11 +2730,7 @@ export class ZyfaiSDK {
       // Get Safe address (predeployed wallets use the backend-assigned
       // address; they are never derived from the EOA).
       await this.hydrateSessionWallet();
-      const safeAddress = await this.getSafeAddressFor(userAddress, chainId);
-      if (!safeAddress) {
-        throw new Error("Smart wallet address is not available");
-      }
-
+      let safeAddress = await this.getSafeAddressFor(userAddress, chainId);
       const amountBigInt = BigInt(amount);
 
       const ownerType = await getAccountType(
@@ -2751,6 +2747,18 @@ export class ZyfaiSDK {
         );
       }
 
+      // A fresh contract owner has no deterministic child address. The execution
+      // API assigns it during deployment; never attempt a transfer before that.
+      let nestedOnboarded = false;
+      if (!safeAddress && ownerType === "Safe" && !this.isPredeployed) {
+        await this.ensureNestedOwnerReadyForDeposit(userAddress, chainId, strategy);
+        safeAddress = await this.getSafeAddressFor(userAddress, chainId);
+        nestedOnboarded = true;
+      }
+      if (!safeAddress) {
+        throw new Error("Smart wallet address is not available");
+      }
+
       const [isDeployed, currentSafeBalance] = await Promise.all([
         isSafeDeployed(safeAddress, chainConfig.publicClient),
         minRequired !== undefined
@@ -2765,7 +2773,7 @@ export class ZyfaiSDK {
       ]).then(([deployed, balance]) => [deployed, balance] as const);
 
       if (!isDeployed) {
-        if (ownerType === "Safe" && !this.isPredeployed) {
+        if (ownerType === "Safe" && !this.isPredeployed && !nestedOnboarded) {
           await assertParentSafeDeployedOnChain(
             userAddress as Address,
             chainConfig.publicClient,
@@ -2811,7 +2819,7 @@ export class ZyfaiSDK {
         }
       }
 
-      if (ownerType === "Safe" && isDeployed) {
+      if (ownerType === "Safe" && isDeployed && !nestedOnboarded) {
         await assertParentSafeDeployedOnChain(
           userAddress as Address,
           chainConfig.publicClient,
