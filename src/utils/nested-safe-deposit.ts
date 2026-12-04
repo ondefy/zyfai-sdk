@@ -7,6 +7,8 @@ import {
   type Hex,
   type PublicClient,
   getAddress,
+  decodeEventLog,
+  parseAbiItem,
 } from "viem";
 
 export const NESTED_SAFE_DEPOSIT_TIMEOUT_MS = 20 * 60 * 1000;
@@ -263,4 +265,54 @@ export async function waitForSafeTransferExecution(params: {
       `${params.safeTxHash ? ` (safeTxHash ${params.safeTxHash})` : ""}. ` +
       `Call sendDeposit again once co-signers have executed the proposal; it resumes that transfer instead of proposing another.`,
   );
+}
+
+const TRANSFER_EVENT = parseAbiItem("event Transfer(address indexed from, address indexed to, uint256 value)");
+
+/** Poll exactly the provider-returned proposal/transaction hash; never adopt a similar transfer. */
+export async function waitForExactSafeDepositExecution(params: {
+  parentSafe: Address;
+  childSafe: Address;
+  chainId: number;
+  tokenAddress: Address;
+  amount: bigint;
+  proposalHash: Hex;
+  publicClient: PublicClient;
+  timeoutMs?: number;
+  pollMs?: number;
+}): Promise<Hex> {
+  const started = Date.now();
+  const timeoutMs = params.timeoutMs ?? NESTED_SAFE_DEPOSIT_TIMEOUT_MS;
+  const pollMs = params.pollMs ?? NESTED_SAFE_DEPOSIT_POLL_MS;
+  let hash = params.proposalHash;
+  try {
+    do {
+      // Some Safe providers return an actual chain hash instead of a Safe tx hash.
+      const receipt = await params.publicClient.getTransactionReceipt({ hash }).catch(() => undefined);
+      if (receipt) {
+        if (receipt.status !== "success") throw new Error("Safe transfer reverted");
+        const matches = receipt.logs.some((log) => {
+          if (!sameAddress(log.address, params.tokenAddress)) return false;
+          try {
+            const decoded = decodeEventLog({ abi: [TRANSFER_EVENT], data: log.data, topics: log.topics });
+            return sameAddress(decoded.args.from, params.parentSafe) &&
+              sameAddress(decoded.args.to, params.childSafe) && decoded.args.value === params.amount;
+          } catch { return false; }
+        });
+        if (!matches) throw new Error("Executed transaction does not contain the expected parent-to-child transfer");
+        return hash;
+      }
+      if (safeTxServiceNetworkName(params.chainId) && hash === params.proposalHash) {
+        const proposal = await findSafeTransferByHash({ chainId: params.chainId, safeTxHash: params.proposalHash });
+        if (proposal?.isExecuted && proposal.transactionHash) {
+          hash = proposal.transactionHash;
+          continue;
+        }
+      }
+      await new Promise((resolve) => setTimeout(resolve, pollMs));
+    } while (Date.now() - started < timeoutMs);
+    throw new Error("Timed out waiting for Safe transfer execution");
+  } catch (error) {
+    throw new Error(`Safe deposit proposal ${params.proposalHash}: ${(error as Error).message}. Resume this exact proposal with resumeNestedSafeDeposit; do not send another transfer.`);
+  }
 }

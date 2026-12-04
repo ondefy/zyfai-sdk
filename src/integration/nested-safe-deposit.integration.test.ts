@@ -21,8 +21,8 @@ import {
 
 const CHAIN_ID = 8453;
 const ASSET = "USDC";
-/** ~0.1 USDC. Vary raw units so repeat runs do not resume an executed Safe transfer. */
-const DEPOSIT_AMOUNT = 100_000n + (BigInt(Date.now()) % 1000n);
+/** Repeat the same amount to exercise distinct deposit proposals across runs. */
+const DEPOSIT_AMOUNT = 100_000n;
 
 const TRANSFER_EVENT = parseAbiItem(
   "event Transfer(address indexed from, address indexed to, uint256 value)",
@@ -75,7 +75,7 @@ describeIntegrationSuite(
        *    - Signature 1: proposer signs in the app that called sendDeposit.
        *    - Signature 2: another owner signs the pending Safe tx in Safe App.
        *    - SDK polls Safe Transaction Service until the transfer executes, then registers the deposit.
-       *    - A timed-out sendDeposit can be resumed with another sendDeposit (same amount, 24h window).
+       *    - Persist onSafeProposal's reference, then resumeNestedSafeDeposit(reference) after a timeout.
        *
        * 3) Withdraw — session key on child; no extra parent-Safe multisig unless your custody flow adds it.
        *

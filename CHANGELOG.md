@@ -4,12 +4,6 @@
 
 ### Patch Changes
 
-- [#119](https://github.com/ondefy/zyfai-sdk/pull/119) [`2693a76`](https://github.com/ondefy/zyfai-sdk/commit/2693a76a772332d0158a0a4e0075e04aded94e35) Thanks [@joepegler](https://github.com/joepegler)! - Refresh signing clients when the connector or chain changes and reject mismatched authenticated write addresses.
-
-- [#118](https://github.com/ondefy/zyfai-sdk/pull/118) [`4485bb4`](https://github.com/ondefy/zyfai-sdk/commit/4485bb4a0a4a72780bf23b305d86e377af5ab6a2) Thanks [@joepegler](https://github.com/joepegler)! - Check nested session permissions and register the requested chain independently of the login session flag.
-
-- [#117](https://github.com/ondefy/zyfai-sdk/pull/117) [`a44e3f9`](https://github.com/ondefy/zyfai-sdk/commit/a44e3f9f28077ba3b78154aa78e9aa25a4d43b1e) Thanks [@joepegler](https://github.com/joepegler)! - Resolve the backend-assigned child after onboarding an unregistered parent Safe on its first direct deposit.
-
 - [#115](https://github.com/ondefy/zyfai-sdk/pull/115) [`95a33ca`](https://github.com/ondefy/zyfai-sdk/commit/95a33ca1e1930e582bddda1efb3755e752751262) Thanks [@PaulDeFi](https://github.com/PaulDeFi)! - Wait up to 180 seconds for the typed-data Safe deploy, which the execution API answers only after the intent executes on-chain.
 
 ## 1.9.1

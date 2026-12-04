@@ -7,6 +7,7 @@ import {
   findSafeTransferProposal,
   safeTxServiceNetworkName,
   waitForSafeTransferExecution,
+  waitForExactSafeDepositExecution,
 } from "./nested-safe-deposit";
 
 const PARENT = "0xd11a04fbc05b4a2029c5b8843f1763e9bc8ba01f" as Address;
@@ -237,5 +238,36 @@ describe("waitForSafeTransferExecution", () => {
         pollMs: 1,
       }),
     ).rejects.toThrow(/Timed out waiting for Safe transfer/);
+  });
+});
+describe("waitForExactSafeDepositExecution", () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  it("never searches by transfer amount when the proposal is not indexed", async () => {
+    const proposalHash = `0x${"22".repeat(32)}` as const;
+    const fetch = vi.fn().mockResolvedValue({ ok: false });
+    vi.stubGlobal("fetch", fetch);
+    const publicClient = {
+      getTransactionReceipt: vi.fn().mockRejectedValue(new Error("not mined")),
+    } as unknown as PublicClient;
+    await expect(waitForExactSafeDepositExecution({
+      parentSafe: PARENT, childSafe: CHILD, chainId: 8453,
+      tokenAddress: USDC, amount: AMOUNT, proposalHash, publicClient,
+      timeoutMs: 1, pollMs: 1,
+    })).rejects.toThrow(proposalHash);
+    expect(fetch).toHaveBeenCalled();
+    for (const [url] of fetch.mock.calls) {
+      expect(url).toContain(`/multisig-transactions/${proposalHash}/`);
+    }
+  });
+
+  it("rejects a successful receipt without the specified transfer", async () => {
+    const publicClient = {
+      getTransactionReceipt: vi.fn().mockResolvedValue({ status: "success", logs: [] }),
+    } as unknown as PublicClient;
+    await expect(waitForExactSafeDepositExecution({
+      parentSafe: PARENT, childSafe: CHILD, chainId: 8453, tokenAddress: USDC,
+      amount: AMOUNT, proposalHash: ON_CHAIN_HASH, publicClient,
+    })).rejects.toThrow("does not contain the expected parent-to-child transfer");
   });
 });
