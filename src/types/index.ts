@@ -2,6 +2,8 @@
  * Public TypeScript types for `@zyfai/sdk` request/response shapes and events.
  */
 
+import type { SupportedChainId } from "../config/chains";
+
 /** Checksummed Ethereum address. */
 export type Address = `0x${string}`;
 /** Hex-encoded byte string (e.g. signatures, calldata). */
@@ -14,6 +16,13 @@ export type Hex = `0x${string}`;
  */
 export type Strategy = "conservative" | "aggressive" | "yieldmaxxing";
 
+/** Strategy labels returned on opportunity rows (includes renamed public tiers). */
+export type OpportunityStrategyType =
+  | "conservative"
+  | "balanced"
+  | "advanced"
+  | Strategy;
+
 /** Public asset symbols supported by the SDK */
 export type SupportedAsset =
   | "USDC"
@@ -21,7 +30,27 @@ export type SupportedAsset =
   | "EURC"
   | "USDT"
   | "PYUSD"
-  | "NVDAc";
+  | "NVDAc"
+  | "WBTC";
+
+/**
+ * Asset filter accepted by `getVolume`.
+ *
+ * The backend sums deposits in the asset's own units, so only the USD
+ * stablecoins (`usdc`, `usdt`) read 1:1 as dollars. Volatile assets are
+ * left out until the endpoint prices them.
+ */
+export type VolumeAssetType = "usdc" | "eth" | "eurc" | "usdt";
+
+/** Asset filter accepted by `getHistory` — one per {@link SupportedAsset}. */
+export type HistoryAssetType =
+  | "usdc"
+  | "eth"
+  | "eurc"
+  | "usdt"
+  | "pyusd"
+  | "nvdac"
+  | "wbtc";
 
 /** Optional per-chain RPC URLs for on-chain reads and writes. */
 export interface RpcUrlsConfig {
@@ -126,6 +155,8 @@ export interface DeploySafeResponse {
 // User Profile types
 
 export interface UpdateUserProfileRequest {
+  smartWallet?: Address;
+  executorProxy?: boolean;
   strategy?: string;
   protocols?: string[];
   autoSelectProtocols?: boolean;
@@ -141,6 +172,8 @@ export interface UpdateUserProfileRequest {
 
 /** @internal */
 export interface UpdateUserProfileInternalRequest {
+  smartWallet?: Address;
+  executorProxy?: boolean;
   omniAccount?: boolean;
   chains?: number[];
   agentName?: string;
@@ -195,9 +228,11 @@ export interface LoginResponse {
 
 /** @internal */
 export interface AddSessionKeyRequest {
-  signer: Address;
-  hash: Hex;
-  nonces: number[];
+  signer?: Address;
+  hash?: Hex;
+  nonces?: number[];
+  /** Intent-only registration after owner-signed Emissary enable on chain. */
+  chainId?: number;
 }
 
 /** @internal */
@@ -238,6 +273,30 @@ export interface SmartWalletResponse {
    * the Safe is not deployed.
    */
   isOwner: boolean;
+}
+
+/** Next nested-parent action after wallet connect (integrator-owned). */
+export type NestedSafeOnboardingStep =
+  | "deploy"
+  | "deposit"
+  | "withdraw"
+  | "ready";
+
+export interface NestedSafeOnboardingStatus {
+  isNestedOwner: boolean;
+  childRegistered: boolean;
+  childDeployed: boolean;
+  sessionActive: boolean;
+  hasPortfolioBalance: boolean;
+  suggestedStep: NestedSafeOnboardingStep;
+  child: SmartWalletResponse | null;
+}
+
+export interface NestedSafeOnboardingStatusResponse {
+  success: boolean;
+  userAddress: string;
+  chainId: number;
+  status: NestedSafeOnboardingStatus;
 }
 
 export interface Protocol {
@@ -738,15 +797,15 @@ export interface Opportunity {
   tvl?: number;
   asset?: string;
   risk?: string;
-  /** Public {@link Strategy} bucket for this pool. */
-  strategyType: Strategy;
+  /** Strategy tier for this pool (see {@link OpportunityStrategyType}). */
+  strategyType: OpportunityStrategyType;
   status?: string;
 }
 
 export interface OpportunitiesResponse {
   success: boolean;
   chainId?: number;
-  strategyType: Strategy;
+  strategyType: OpportunityStrategyType;
   data: Opportunity[];
 }
 
@@ -816,10 +875,146 @@ export interface DepositResponse {
   /** Deposited amount in least units (decimal string). */
   amount: string;
   /**
+   * How the collateral reached the Safe.
+   * `direct` sends the collateral by permit or wallet transfer. `swap` converts another token
+   * through Relay. `wrap` turns same-chain native ETH into WETH, then transfers it.
+   */
+  route?: "direct" | "swap" | "wrap";
+  /** Relay funding order id when `route` is `swap`. */
+  orderId?: string;
+  /**
    * Deposit lifecycle record. After `sendDeposit`, status is usually
    * `handover_pending` until {@link ZyfaiSDK.waitForDepositCredit} completes.
    */
   registration: DepositLifecycleResponse;
+}
+
+/** Current sponsored first-deposit intent for the authenticated EOA. */
+export interface FirstPermitDepositStatus {
+  id: string;
+  status: "prepared" | "queued" | "submitted" | "registered" | "failed";
+  chainId: SupportedChainId;
+  token: Address;
+  /** Exact collateral amount in least units. */
+  amount: string;
+  /** Available after the backend registers the confirmed pull. */
+  depositId: string | null;
+  txHash: Hex | null;
+}
+
+/**
+ * Spend a token that is not already the destination collateral.
+ * The execution API quotes Relay; the connected wallet signs the steps.
+ */
+export interface SwapDepositParams {
+  /** Funding wallet EOA. */
+  userAddress: string;
+  /** Chain the spent token is on. May differ from the deposit chain. */
+  originChainId: number;
+  /** Spent token contract. The zero address is native ETH. */
+  originCurrency: string;
+  /** Spend amount in the origin token's least units. */
+  originAmount: string;
+  /** Chain the collateral should arrive on. */
+  destinationChainId: SupportedChainId;
+  /**
+   * Collateral Relay should deliver (`USDC`, `WETH`, `EURC`, `cbBTC`, …).
+   * The server resolves the contract.
+   */
+  destinationAsset: string;
+  /** Optional first-deposit {@link Strategy}. */
+  strategy?: Strategy;
+  /**
+   * Max slippage tolerance in basis points (default 200; max 500).
+   * Stored on the funding order at quote time. Ignored when `orderId` is set;
+   * the stored order's value is used on sign.
+   */
+  slippageBps?: number;
+  /**
+   * Existing review quote to sign. Origin chain, origin token, destination
+   * chain, and destination asset must match that order. Omit to create a new
+   * funding order.
+   */
+  orderId?: string;
+}
+
+/** Review quote for a Relay swap deposit. The wallet has not signed yet. */
+export interface SwapDepositQuote {
+  orderId: string;
+  status: string;
+  spend: string;
+  expectedOutput: string;
+  minimumOutput: string;
+  destinationChainId: number;
+  destinationCurrency: string;
+  destinationAsset: string;
+  fees: { name?: string; amount?: string; amountUsd?: string }[];
+  investEligible: boolean;
+  expiresAt: string | null;
+  timeEstimate?: number | null;
+}
+
+/** Stored Relay funding order, including any linked deposit lifecycle. */
+export interface SwapDepositOrder {
+  id: string;
+  status: string;
+  depositId: string | null;
+  sourceTxHashes: string[];
+  destinationTxHashes: string[];
+  /** Chain the spent token is on. */
+  originChainId: number;
+  /** Spent token contract stored with the order. */
+  originCurrency: string;
+  destinationChainId: number;
+  destinationCurrency: string;
+  destinationAsset: string;
+  minimumOutput: string | null;
+  providerStatus?: string | null;
+  lastError?: string | null;
+}
+
+/**
+ * `sendDeposit` input. Omit `spendToken` to deposit `asset` directly on `chainId`.
+ * Set `spendToken` when the wallet holds a different token or chain.
+ */
+/** Serializable identity of a submitted nested Safe deposit. Persist before waiting. */
+export interface NestedSafeDepositReference {
+  userAddress: Address;
+  chainId: SupportedChainId;
+  childSafe: Address;
+  asset: string;
+  amount: string;
+  /** Safe proposal hash or actual transaction hash returned by the connector. */
+  proposalHash: Hex;
+}
+
+export interface SendDepositParams {
+  /** Called after a direct Safe proposal is submitted, before polling its execution. */
+  onSafeProposal?: (reference: NestedSafeDepositReference) => void | Promise<void>;
+  userAddress: string;
+  /** Chain the collateral should arrive on. */
+  chainId: SupportedChainId;
+  /** Collateral that should land in the Safe. */
+  asset: string;
+  /**
+   * Least units of the token being spent.
+   * For a direct deposit this is the collateral amount.
+   */
+  amount: string;
+  strategy?: Strategy;
+  /**
+   * Token the wallet spends. A collateral symbol or its contract on `chainId`
+   * stays a direct deposit. Anything else is swapped into `asset`.
+   */
+  spendToken?: string;
+  /** Chain the spend token is on. Defaults to `chainId`. */
+  spendChainId?: number;
+  /**
+   * Max slippage tolerance in basis points when this call swaps (default 200;
+   * max 500). Ignored for a direct transfer or a same-chain ETH wrap.
+   * Fixed when the funding order is created.
+   */
+  slippageBps?: number;
 }
 
 /**
@@ -887,6 +1082,57 @@ export interface WithdrawLifecycleResponse {
   lastError?: string | null;
   statusUrl: string;
   estimatedClaimAt?: string | null;
+}
+
+/** Base Merkl campaign slots served by the data API. */
+export type BaseMerklCampaignId = "base" | "base-new-tvl" | "base/rzfi";
+
+/** A Zyfai Merkl incentive campaign on Base, from {@link ZyfaiSDK.getBaseMerklCampaigns}. */
+export interface MerklCampaign {
+  id: BaseMerklCampaignId;
+  name: string;
+  /** Current campaign APR as a decimal (0.011 = 1.1%), on top of strategy yield. */
+  apr: number;
+  tvlUsd: number;
+  activeWallets: number;
+  rewardToken: Address;
+  totalRewards: number;
+  dailyRewardAmount: number;
+  startDate: string;
+  endDate: string;
+  /** True while now is between startDate and endDate. */
+  isActive: boolean;
+}
+
+/** Unsigned rZFI claim from {@link ZyfaiSDK.buildRzfiClaimTransaction}. */
+export interface RzfiClaimTransaction {
+  /** Safe that receives the rZFI. */
+  safeAddress: Address;
+  chainId: 8453;
+  /** rZFI being claimed, in wei (18 decimals). */
+  claimableAmount: string;
+  to: Address;
+  data: Hex;
+  value: "0";
+}
+
+/**
+ * Two-step rZFI claim state from {@link ZyfaiSDK.prepareRzfiClaim} and
+ * {@link ZyfaiSDK.submitRzfiClaim}.
+ */
+export interface RzfiClaimResponse {
+  success: boolean;
+  status: "pending" | "claimed";
+  /** Safe that receives the rZFI (Base). */
+  safeAddress: Address;
+  /** rZFI being claimed, in wei (18 decimals). */
+  claimableAmount: string;
+  /** Present when pending: sign with the owner EOA (personal_sign of the raw hash). */
+  userOpHashToSign?: Hex;
+  /** Present when pending: the userOperation behind the hash, for verification. */
+  userOperation?: Record<string, unknown>;
+  /** Present when claimed. */
+  txHash?: Hex;
 }
 
 export interface LogDepositResponse {
@@ -1139,6 +1385,13 @@ export interface CustomizeBatchRequest {
 
 export interface CustomizeBatchResponse {
   success: boolean;
+}
+
+export interface GetAvailablePoolsOptions {
+  /** Omit pools whose status is not live. Default false. */
+  liveOnly?: boolean;
+  /** Include each pool's status. Default false. */
+  includeStatus?: boolean;
 }
 
 export interface GetPoolsResponse {

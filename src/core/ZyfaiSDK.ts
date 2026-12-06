@@ -3,7 +3,7 @@
  */
 
 import { HttpClient } from "../utils/http-client";
-import { sleep } from "../utils/poll";
+import { pollUntil, sleep } from "../utils/poll";
 import { isWithdrawSettlementTerminal } from "../utils/withdraw-lifecycle-polling";
 import {
   parseTokenUsdPrice,
@@ -18,12 +18,21 @@ import {
 } from "../config/endpoints";
 import {
   ERC20_ABI,
+  WETH_DEPOSIT_ABI,
   erc20TransferWriteAbi,
   IDENTITY_REGISTRY_ABI,
   IDENTITY_REGISTRY_ADDRESS,
   VAULT_ABI,
   VAULT_ADDRESS,
+  MERKL_DISTRIBUTOR_ABI,
+  MERKL_DISTRIBUTOR_ADDRESS,
+  RZFI_TOKEN_ADDRESS,
+  SAFE_ABI,
 } from "../config/abis";
+import {
+  encodeRzfiClaimExecTransaction,
+  fetchMerklRzfiReward,
+} from "../utils/rzfi-claim";
 import {
   MIN_PORTFOLIO_BALANCE,
   MIN_PORTFOLIO_USD,
@@ -52,7 +61,12 @@ import type {
   Session,
   SessionKeyResponse,
   DepositResponse,
+  FirstPermitDepositStatus,
   LogDepositResponse,
+  RzfiClaimResponse,
+  RzfiClaimTransaction,
+  BaseMerklCampaignId,
+  MerklCampaign,
   DepositLifecycleResponse,
   WaitForDepositCreditOptions,
   WaitForDepositPositionOptions,
@@ -103,6 +117,7 @@ import type {
   RegisterAgentResponse,
   CustomizationConfig,
   CustomizeBatchResponse,
+  GetAvailablePoolsOptions,
   GetPoolsResponse,
   GetSelectedPoolsResponse,
   AssetTypeSettingsRow,
@@ -122,6 +137,14 @@ import type {
   VaultSharesResponse,
   VaultAsset,
   SupportedAsset,
+  VolumeAssetType,
+  HistoryAssetType,
+  SendDepositParams,
+  NestedSafeDepositReference,
+  NestedSafeOnboardingStatusResponse,
+  SwapDepositParams,
+  SwapDepositQuote,
+  SwapDepositOrder,
 } from "../types";
 import { PrivateKeyAccount, privateKeyToAccount } from "viem/accounts";
 import {
@@ -129,10 +152,39 @@ import {
   custom,
   http,
   getAddress,
+  isAddressEqual,
   encodeFunctionData,
+  defineChain,
   type WalletClient,
   type PublicClient,
 } from "viem";
+import { execute, type Execute } from "@relayprotocol/relay-sdk";
+import {
+  isNativeSpendToken,
+  resolveDepositRoute,
+} from "../deposits/deposit-route";
+import { assertStoredFundingOrderRoute } from "../deposits/funding-order-route";
+import { resolveCollateralMinimum } from "../deposits/collateral-minimum";
+import {
+  firstPermitTypes,
+  matchesFirstPermitDeposit,
+  validateFirstPermit,
+  type FirstPermitDepositRequest,
+  type FirstPermitDepositAvailability,
+  type PreparedFirstPermitDeposit,
+} from "../deposits/first-permit-deposit";
+import {
+  MAX_RELAY_SLIPPAGE_BPS,
+  resolveRelaySlippageBps,
+} from "../deposits/relay-slippage";
+import { ensureRelaySdkClient } from "../deposits/relay-client";
+import {
+  collectRelayDestinationTxHashes,
+  collectRelaySourceTxHashes,
+  selectRelayCreditTxHash,
+  transferAmountTo,
+  type RelayCreditReceipt,
+} from "../deposits/relay-fill";
 import {
   getChainConfig,
   isSupportedChain,
@@ -149,14 +201,26 @@ import {
   getAccountType,
   isSafeDeployed,
   isOwnableValidatorOwner,
+  isSafeDeployPermissionsReady,
+  postSafeDeployPrepare,
   signSessionKey,
   type SigningParams,
 } from "../utils/safe-account";
 import {
+  assertParentSafeDeployedOnChain,
+  waitForExactSafeDepositExecution,
+} from "../utils/nested-safe-deposit";
+import {
+  buildNestedSafeOnboardingStatus,
+  portfolioHasWithdrawableBalance,
+} from "../utils/nested-safe-onboarding";
+import {
   toInternalStrategy,
+  toDataStrategy,
   convertStrategyToPublic,
   convertStrategiesToPublic,
   isValidPublicStrategy,
+  shouldDefaultAutoSelectNewVaults,
   toPublicStrategyOrUndefined,
   convertStrategiesToPublicAndNaming,
   convertAssetInternally,
@@ -175,7 +239,7 @@ import {
   enrichPortfolioWithFees,
   enrichRebalanceLog,
 } from "../utils/zyfi-fees";
-import { SiweMessage } from "siwe";
+import { createSiweMessage } from "viem/siwe";
 
 /** Thrown when {@link ZyfaiSDK.waitForDepositCredit} exceeds its polling timeout. */
 class DepositCreditTimeoutError extends Error {
@@ -224,7 +288,12 @@ class AgentDepositIntentTimeoutError extends Error {
  * @remarks
  * The connected wallet from {@link ZyfaiSDK.connectAccount} is used for **signing only**
  * (SIWE, on-chain transfers). Pass the user's **EOA** as `userAddress` on execution
- * methods; the backend resolves the assigned Safe.
+ * methods for pool onboarding; the backend resolves the assigned Safe.
+ *
+ * **Nested Safe owners:** connect the parent Safe (WalletConnect or Safe App) and pass
+ * that Safe address as `userAddress`. {@link ZyfaiSDK.sendDeposit} deploys the child
+ * Zyfai Safe, enables the session, and transfers collateral from the parent on chains
+ * where the parent has code.
  *
  * First-time onboarding uses predeployed Safes: {@link ZyfaiSDK.sendDeposit} handles
  * session and deploy-on-first-deposit without {@link ZyfaiSDK.deploySafe} or
@@ -232,6 +301,19 @@ class AgentDepositIntentTimeoutError extends Error {
  *
  * @see {@link https://docs.zyf.ai/docs/sdk/agent-quickstart | Agent quickstart}
  */
+const thrownMessage = (error: unknown): string => {
+  if (error instanceof Error) return error.message;
+  if (
+    error &&
+    typeof error === "object" &&
+    "message" in error &&
+    typeof error.message === "string"
+  ) {
+    return error.message;
+  }
+  return String(error);
+};
+
 export class ZyfaiSDK {
   private httpClient: HttpClient;
   private signer: PrivateKeyAccount | null = null;
@@ -250,6 +332,10 @@ export class ZyfaiSDK {
   private sessionEoa: Address | null = null;
   /** When set, profile writes use agent-accessible endpoints instead of PATCH /users/me. */
   private sessionChannel?: UserSessionAuth["channel"];
+  /** Serialize concurrent connectAccount calls (e.g. React StrictMode double mount). */
+  private connectAccountInFlight: Promise<Address> | null = null;
+  /** One SIWE prompt at a time. Register must not send a second personal_sign. */
+  private authenticateUserInFlight: Promise<void> | null = null;
 
   /**
    * Create an SDK instance with an existing Zyfai user JWT (no wallet connected).
@@ -362,15 +448,26 @@ export class ZyfaiSDK {
     return loginResponse;
   }
 
-  /**
-   * Warn that a legacy method is deprecated in favor of sendDeposit.
-   * Predeployed wallets no longer require deploySafe / createSessionKey.
-   */
+  /** Warn that a deprecated compatibility method was called. */
   private warnDeprecatedOnboardingMethod(methodName: string): void {
     console.warn(
       `[ZyfaiSDK] ${methodName}() is deprecated for partner integrations. ` +
         `Prefer sendDeposit() — predeployed Safes and session keys are handled ` +
         `automatically on first deposit.`,
+    );
+  }
+
+  /**
+   * Warn only a pool wallet, which sendDeposit onboards on its own. A contract
+   * owner is never predeployed and reaches these methods through sendDeposit,
+   * so warning unconditionally tells that caller to use what it just called.
+   * Call after authentication, once `isPredeployed` is resolved.
+   */
+  private warnPredeployedOnboardingMethod(methodName: string): void {
+    if (!this.isPredeployed) return;
+    console.warn(
+      `[ZyfaiSDK] ${methodName}() is not needed for a predeployed wallet — ` +
+        `sendDeposit() deploys the Safe and enables the agent session on first deposit.`,
     );
   }
 
@@ -429,19 +526,39 @@ export class ZyfaiSDK {
    *
    * @returns Promise that resolves when authentication is complete
    */
-  private async authenticateUser(): Promise<void> {
+  private authenticateUser(): Promise<void> {
+    if (this.authenticatedUserId !== null || this.httpClient.hasAuthToken()) {
+      return Promise.resolve();
+    }
+    if (!this.authenticateUserInFlight) {
+      this.authenticateUserInFlight = this.performAuthenticateUser().finally(
+        () => {
+          this.authenticateUserInFlight = null;
+        },
+      );
+    }
+    return this.authenticateUserInFlight;
+  }
+
+  private async performAuthenticateUser(): Promise<void> {
     try {
-      // Skip if already authenticated
-      if (this.authenticatedUserId !== null) {
-        return;
-      }
-      if (this.httpClient.hasAuthToken()) {
+      if (this.authenticatedUserId !== null || this.httpClient.hasAuthToken()) {
         return;
       }
 
       const walletClient = this.getWalletClient();
+      const rawAccount = walletClient.account;
+      const connected =
+        typeof rawAccount === "string"
+          ? rawAccount
+          : rawAccount?.address;
+      if (!connected) {
+        throw new Error(
+          "Wallet account address is missing. Call connectAccount() after the wallet is connected.",
+        );
+      }
       // Ensure address is EIP-55 checksummed (required by SIWE)
-      const userAddress = getAddress(walletClient.account!.address);
+      const userAddress = getAddress(connected);
       // Use stored chain ID if available (for private key connections), otherwise use wallet client's chain or default
       const chainId = this.currentChainId || walletClient.chain?.id || 8453; // Default to Base
 
@@ -471,23 +588,27 @@ export class ZyfaiSDK {
         domain = new URL(this.executionApiUrl).host;
       }
 
-      const messageObj = new SiweMessage({
+      const issuedAt = new Date();
+      const messageFields = {
         address: userAddress,
-        chainId: chainId,
-        domain: domain,
+        chainId,
+        domain,
         nonce: challengeResponse.nonce,
         statement: "Sign in with Ethereum",
-        uri: uri,
-        version: "1",
-        issuedAt: new Date().toISOString(),
-      });
+        uri,
+        version: "1" as const,
+        issuedAt,
+      };
+      // viem formats the EIP-4361 string. The `siwe` package parser needs Node's
+      // Buffer and throws in Vite (`reading 'from'`).
+      const messageString = createSiweMessage(messageFields);
+      const messageObj = {
+        ...messageFields,
+        issuedAt: issuedAt.toISOString(),
+      };
 
-      // Step 3: Create the message string for signing
-      const messageString = messageObj.prepareMessage();
-
-      // Step 4: Sign the message
       const signature = await walletClient.signMessage({
-        account: walletClient.account!,
+        account: userAddress,
         message: messageString,
       });
 
@@ -598,6 +719,11 @@ export class ZyfaiSDK {
       };
 
       // Add global fields that stay at root level
+      if (request.smartWallet !== undefined)
+        payload.smartWallet = request.smartWallet;
+      if (request.executorProxy !== undefined)
+        payload.executorProxy = request.executorProxy;
+      if (request.chains !== undefined) payload.chains = request.chains;
       if (request.omniAccount !== undefined)
         payload.omniAccount = request.omniAccount;
       if (request.agentName !== undefined)
@@ -960,6 +1086,73 @@ export class ZyfaiSDK {
    * const provider = await connector.getProvider();
    * await sdk.connectAccount(provider);
    */
+  private async resolveConnectAddress(account: string | any): Promise<Address> {
+    if (typeof account === "string") {
+      let privateKey = account;
+      if (!privateKey.startsWith("0x")) {
+        privateKey = `0x${privateKey}`;
+      }
+      return privateKeyToAccount(privateKey as Hex).address;
+    }
+    const provider = account;
+    if (!provider) {
+      throw new Error(
+        "Invalid account parameter. Expected private key string or wallet provider.",
+      );
+    }
+    if (provider.account && provider.transport) {
+      const accountField = provider.account as
+        | Address
+        | { address: Address; type?: string };
+      const resolvedAddress =
+        typeof accountField === "string"
+          ? accountField
+          : accountField.address;
+      if (!resolvedAddress) {
+        throw new Error("Wallet client is missing account address");
+      }
+      return getAddress(resolvedAddress);
+    }
+    if (provider.request) {
+      const eip1193 =
+        typeof provider.request === "function"
+          ? provider
+          : typeof provider.provider?.request === "function"
+            ? provider.provider
+            : null;
+      if (!eip1193) {
+        throw new Error(
+          "Wallet provider has no EIP-1193 request method. Pass the connector getProvider() result.",
+        );
+      }
+      const accounts = (await eip1193.request({
+        method: "eth_accounts",
+      })) as ReadonlyArray<string | { address: string }>;
+      const fallbackAccounts =
+        accounts?.length > 0
+          ? accounts
+          : ((await eip1193.request({
+              method: "eth_requestAccounts",
+            })) as ReadonlyArray<string | { address: string }>);
+      const raw = fallbackAccounts?.[0];
+      const accountAddress =
+        typeof raw === "string"
+          ? raw
+          : typeof raw?.address === "string"
+            ? raw.address
+            : undefined;
+      if (!accountAddress) {
+        throw new Error(
+          "Wallet returned an account without an address. Reconnect via WalletConnect.",
+        );
+      }
+      return getAddress(accountAddress);
+    }
+    throw new Error(
+      "Invalid wallet provider. Expected EIP-1193 provider or viem WalletClient.",
+    );
+  }
+
   async connectAccount(
     account: string | any,
     chainId: SupportedChainId = 8453 as SupportedChainId,
@@ -968,8 +1161,28 @@ export class ZyfaiSDK {
       throw new Error(`Unsupported chain ID: ${chainId}`);
     }
 
+    const resolvedAddress = await this.resolveConnectAddress(account);
+    if (
+      this.sessionEoa &&
+      this.httpClient.hasAuthToken() &&
+      this.authenticatedUserId !== null &&
+      isAddressEqual(resolvedAddress, this.sessionEoa) &&
+      this.currentChainId === chainId &&
+      (account === this.currentProvider || account === this.walletClient)
+    ) {
+      this.currentChainId = chainId;
+      return resolvedAddress;
+    }
+
+    if (this.connectAccountInFlight) {
+      throw new Error("Wallet connection already in progress; retry after it completes");
+    }
+
+  const connect = (async (): Promise<Address> => {
     // Reset authentication when connecting a new account
     this.authenticatedUserId = null;
+    this.hasActiveSessionKey = false;
+    this.signer = null;
     this.isPredeployed = false;
     this.predeployedResolved = false;
     this.connectedSmartWallet = null;
@@ -1022,41 +1235,91 @@ export class ZyfaiSDK {
         );
       }
 
-      // Handle modern wallet providers (EIP-1193 providers)
-      if (provider.request) {
-        const accounts = await provider.request({
+      // A viem WalletClient also has request. Check it first so an HTTP or
+      // local-account client is not asked for eth_requestAccounts.
+      if (provider.account && provider.transport) {
+        // Wagmi / viem WalletClient — keep the instance (transport is bound to it).
+        const accountField = provider.account as
+          | Address
+          | { address: Address; type?: string };
+        const resolvedAddress =
+          typeof accountField === "string"
+            ? accountField
+            : accountField.address;
+        if (!resolvedAddress) {
+          throw new Error("Wallet client is missing account address");
+        }
+
+        const hasSignMessage =
+          typeof provider.signMessage === "function" &&
+          typeof provider.request === "function";
+        this.walletClient = hasSignMessage
+          ? (provider as WalletClient)
+          : createWalletClient({
+              account: provider.account,
+              chain: chainConfig.chain,
+              transport: provider.transport,
+            });
+
+        connectedAddress = getAddress(resolvedAddress);
+        if (provider.chain?.id !== undefined && provider.chain.id !== chainId) {
+          throw new Error(`Wallet client chain ${provider.chain.id} does not match requested chain ${chainId}`);
+        }
+        this.currentProvider = null; // No event support for viem clients
+        this.currentChainId = chainId; // Store chain ID for consistency
+      } else if (provider.request) {
+        const eip1193 =
+          typeof provider.request === "function"
+            ? provider
+            : typeof provider.provider?.request === "function"
+              ? provider.provider
+              : null;
+        if (!eip1193) {
+          throw new Error(
+            "Wallet provider has no EIP-1193 request method. Pass the connector getProvider() result.",
+          );
+        }
+
+        const accounts = (await eip1193.request({
           method: "eth_requestAccounts",
-        });
+        })) as ReadonlyArray<string | { address: string }>;
 
         if (!accounts || accounts.length === 0) {
           throw new Error("No accounts found in wallet provider");
         }
 
-        this.walletClient = createWalletClient({
-          account: accounts[0],
-          chain: chainConfig.chain,
-          transport: custom(provider),
-        });
+        const raw = accounts[0];
+        const accountAddress =
+          typeof raw === "string"
+            ? raw
+            : typeof raw?.address === "string"
+              ? raw.address
+              : undefined;
+        if (!accountAddress) {
+          throw new Error(
+            "Wallet returned an account without an address. Reconnect via WalletConnect.",
+          );
+        }
 
-        connectedAddress = accounts[0];
-        this.currentProvider = provider;
+        connectedAddress = getAddress(accountAddress);
+        if (!isAddressEqual(connectedAddress, resolvedAddress)) {
+          throw new Error("Wallet account changed during connection; reconnect");
+        }
+        const providerChain = await eip1193.request({ method: "eth_chainId" });
+        if (Number(providerChain) !== chainId) {
+          throw new Error(`Wallet is on chain ${providerChain}; switch to chain ${chainId} before connecting`);
+        }
+        this.walletClient = createWalletClient({
+          account: connectedAddress,
+          chain: chainConfig.chain,
+          transport: custom(eip1193),
+        });
+        this.currentProvider = eip1193;
         this.currentChainId = chainId; // Store chain ID for consistency
 
-        // Set up event listener for account changes
         if (provider.on) {
           provider.on("accountsChanged", this.handleAccountsChanged.bind(this));
         }
-      } else if (provider.account && provider.transport) {
-        // Handle viem WalletClient or similar objects
-        this.walletClient = createWalletClient({
-          account: provider.account,
-          chain: chainConfig.chain,
-          transport: provider.transport,
-        });
-
-        connectedAddress = provider.account.address;
-        this.currentProvider = null; // No event support for viem clients
-        this.currentChainId = chainId; // Store chain ID for consistency
       } else {
         throw new Error(
           "Invalid wallet provider. Expected EIP-1193 provider or viem WalletClient.",
@@ -1068,6 +1331,16 @@ export class ZyfaiSDK {
     await this.authenticateUser();
 
     return connectedAddress;
+  })();
+
+    this.connectAccountInFlight = connect;
+    try {
+      return await connect;
+    } finally {
+      if (this.connectAccountInFlight === connect) {
+        this.connectAccountInFlight = null;
+      }
+    }
   }
 
   /**
@@ -1141,6 +1414,13 @@ export class ZyfaiSDK {
    * True when userAddress is the signer, wallet client, or agent session EOA.
    * @private
    */
+  private assertConnectedUser(userAddress: string): void {
+    if (!this.isConnectedUser(userAddress) ||
+        (this.sessionEoa && !isAddressEqual(getAddress(userAddress), this.sessionEoa))) {
+      throw new Error("userAddress does not match the authenticated wallet");
+    }
+  }
+
   private isConnectedUser(userAddress: string): boolean {
     const connected =
       this.signer?.address ??
@@ -1150,10 +1430,152 @@ export class ZyfaiSDK {
   }
 
   /**
+   * Nested Safe owners use intent sessions: finish any pending safe-deploy typed-data
+   * (install or emissary enable), then register with chainId only.
+   * @private
+   */
+  /**
+   * Read-only probe for nested owners: on-chain session permissions on `chainId`.
+   * Mirrors the early-return branch in {@link deploySafeAccount} without signing.
+   * @private
+   */
+  private async isNestedChainSessionPermissionsReady(
+    chainId: SupportedChainId,
+  ): Promise<boolean> {
+    const prepare = await postSafeDeployPrepare(this.httpClient, chainId);
+    return isSafeDeployPermissionsReady(prepare);
+  }
+
+  private async registerNestedIntentSessionKey(
+    userAddress: string,
+    chainId: SupportedChainId,
+    strategy?: InternalStrategy,
+  ): Promise<SessionKeyResponse> {
+    if (!this.authenticatedUserId) {
+      throw new Error(
+        "User ID not available. Please ensure authentication completed successfully.",
+      );
+    }
+
+    const chainConfig = getChainConfig(chainId, this.rpcUrls);
+    await deploySafeAccount({
+      owner: this.getWalletClient(chainId),
+      safeOwnerAddress: userAddress as Address,
+      chain: chainConfig.chain,
+      publicClient: chainConfig.publicClient,
+      chainId,
+      httpClient: this.httpClient,
+      strategy,
+    });
+
+    // The backend session record is account-wide. The deployment call above
+    // verifies/completes permissions on this particular chain before reuse.
+    if (this.hasActiveSessionKey) {
+      return {
+        success: true,
+        userId: this.authenticatedUserId,
+        message: "Intent session permissions ready on requested chain",
+        alreadyActive: true,
+      };
+    }
+    const activation = await this.httpClient.post<AddSessionKeyResponse>(
+      ENDPOINTS.SESSION_KEYS_ADD,
+      { chainId },
+    );
+
+    if (!activation?.isActive || !activation?.isEnabled) {
+      throw new Error("Intent session is not active and enabled on the requested chain");
+    }
+    this.hasActiveSessionKey = true;
+
+    return {
+      success: true,
+      userId: this.authenticatedUserId,
+      message: "Intent session key registered",
+      alreadyActive: false,
+      sessionActivation: activation,
+    };
+  }
+
+  private async registerNestedChildProfile(
+    childAddress: Address,
+    chainId: SupportedChainId,
+    strategy?: Strategy,
+  ): Promise<void> {
+    await this.updateUserProfile({
+      smartWallet: childAddress,
+      executorProxy: true,
+      chains: [chainId],
+      strategy,
+      protocols: [],
+      autoSelectProtocols: false,
+      asset: "USDC",
+    });
+  }
+
+  /**
    * SIWE login sets predeployed. Agent sessions (`forUser`) do not, so read it
    * from the user record before allowing a transfer to an undeployed pool Safe.
    * @private
    */
+  /**
+   * Deploy the child Zyfai Safe and session for a nested (contract) owner.
+   * @private
+   */
+  private async ensureNestedOwnerReadyForDeposit(
+    userAddress: string,
+    chainId: SupportedChainId,
+    strategy?: Strategy,
+  ): Promise<void> {
+    if (this.isPredeployed) return;
+
+    const chainConfig = getChainConfig(chainId, this.rpcUrls);
+    const ownerType = await getAccountType(
+      userAddress as Address,
+      chainConfig.publicClient,
+    );
+    if (ownerType !== "Safe") return;
+
+    await assertParentSafeDeployedOnChain(
+      userAddress as Address,
+      chainConfig.publicClient,
+      chainId,
+    );
+
+    const childAddress = await this.getSafeAddressFor(userAddress, chainId);
+    const childDeployed = childAddress
+      ? await isSafeDeployed(childAddress, chainConfig.publicClient)
+      : false;
+    if (!childDeployed) {
+      const deployment = await this.deploySafe(userAddress, chainId, strategy, false);
+      if (!deployment.success) throw new Error("Nested Safe deployment failed");
+      await this.createSessionKey(userAddress, chainId);
+      return;
+    }
+
+    // The install userOp can land while the follow-up v1 enable is still
+    // unsigned, and login can report an active session before that permission
+    // is enabled. Sign only that userOp. deploySafe's already-deployed branch
+    // also calls updateUserProtocols, which would rewrite customized protocol
+    // selections on every later deposit, including when nothing is left to sign.
+    console.info(
+      `[ZyfaiSDK] nested deposit signing pending enable only ` +
+        `chainId=${chainId} owner=${userAddress} ` +
+        `sessionActive=${this.hasActiveSessionKey}`,
+    );
+    await deploySafeAccount({
+      owner: this.getWalletClient(chainId),
+      safeOwnerAddress: userAddress as Address,
+      chain: chainConfig.chain,
+      publicClient: chainConfig.publicClient,
+      chainId,
+      httpClient: this.httpClient,
+    });
+    if (!this.hasActiveSessionKey) {
+      await this.createSessionKey(userAddress, chainId);
+    }
+  }
+
   private async hydrateSessionWallet(): Promise<void> {
     if (this.predeployedResolved || !this.sessionEoa) return;
     const me = await this.httpClient.get<{
@@ -1201,6 +1623,28 @@ export class ZyfaiSDK {
     if (!deriveIfMissing) return null;
 
     const chainConfig = getChainConfig(chainId, this.rpcUrls);
+
+    const ownerType = await getAccountType(
+      userAddress as Address,
+      chainConfig.publicClient,
+    );
+    if (ownerType === "Safe") {
+      if (this.isConnectedUser(userAddress) && this.connectedSmartWallet) {
+        return this.connectedSmartWallet;
+      }
+      try {
+        if (this.httpClient.hasAuthToken()) {
+          const me = await this.httpClient.get<{ smartWallet?: string | null }>(
+            ENDPOINTS.USER_ME,
+          );
+          if (me?.smartWallet) return getAddress(me.smartWallet);
+        }
+      } catch {
+        // SIWE or profile read may not be ready yet
+      }
+      return null;
+    }
+
     return getDeterministicSafeAddress({
       safeOwnerAddress: userAddress as Address,
       chain: chainConfig.chain,
@@ -1238,9 +1682,17 @@ export class ZyfaiSDK {
 
     const chainConfig = getChainConfig(chainId, this.rpcUrls);
 
+    const ownerType = await getAccountType(
+      userAddress as Address,
+      chainConfig.publicClient,
+    );
+
     // Resolve the address (predeployed wallets are never derived locally).
     const safeAddress = await this.getSafeAddressFor(userAddress, chainId);
     if (!safeAddress) {
+      if (ownerType === "Safe") {
+        throw new Error("NESTED_CHILD_UNREGISTERED");
+      }
       throw new Error("Smart wallet address is not available");
     }
 
@@ -1265,11 +1717,138 @@ export class ZyfaiSDK {
   }
 
   /**
+   * Return nested-parent onboarding flags and the suggested next treasury step.
+   *
+   * @group Deposits and withdrawals
+   *
+   * @remarks Requires SIWE via {@link ZyfaiSDK.connectAccount}. Combines child
+   * resolution ({@link ZyfaiSDK.getSmartWalletAddress}), account session
+   * registration, per-chain safe-deploy readiness, and portfolio balances
+   * ({@link ZyfaiSDK.getPortfolio}). Wallet connect remains integrator-side.
+   *
+   * `status.sessionActive` is scoped to `chainId`: the account may have
+   * `hasActiveSessionKey` while another chain still needs {@link ZyfaiSDK.deploySafe}.
+   * When the child is deployed but the session is inactive on the requested chain,
+   * `status.suggestedStep` is `"deploy"` (call `deploySafe` again).
+   *
+   * `status.suggestedStep` is `"deploy"` when the owner is not a nested Safe, the
+   * child is missing or not deployed, or the session is inactive; `"deposit"` when
+   * the session is ready and there is no withdrawable balance; `"withdraw"` when
+   * the child holds withdrawable funds. The `"ready"` type variant is reserved;
+   * current logic does not return it.
+   *
+   * @param userAddress - Parent Safe address from {@link ZyfaiSDK.connectAccount}
+   * @param chainId - Target chain (deployment and session are per chain)
+   *
+   * @returns Success wrapper with {@link NestedSafeOnboardingStatus} on `status`
+   *
+   * @throws When `userAddress` is empty, `chainId` is unsupported, or
+   * `userAddress` does not match the authenticated wallet
+   *
+   * @see https://docs.zyf.ai/docs/sdk/nested-safe-deposit Nested Safe integration
+   * @see https://docs.zyf.ai/docs/sdk/api/get-nested-safe-onboarding-status API reference
+   *
+   * @example
+   * ```typescript
+   * const parent = await sdk.connectAccount(provider, chainId);
+   * const { status } = await sdk.getNestedSafeOnboardingStatus(parent, chainId);
+   * if (status.suggestedStep === "deploy") {
+   *   await sdk.deploySafe(parent, chainId);
+   * }
+   * ```
+   */
+  async getNestedSafeOnboardingStatus(
+    userAddress: string,
+    chainId: SupportedChainId,
+  ): Promise<NestedSafeOnboardingStatusResponse> {
+    if (!userAddress) {
+      throw new Error("User address is required");
+    }
+    if (!isSupportedChain(chainId)) {
+      throw new Error(`Unsupported chain ID: ${chainId}`);
+    }
+
+    await this.authenticateUser();
+    this.assertConnectedUser(userAddress);
+
+    const chainConfig = getChainConfig(chainId, this.rpcUrls);
+    const isNestedOwner =
+      (await getAccountType(userAddress as Address, chainConfig.publicClient)) ===
+      "Safe";
+
+    let child: SmartWalletResponse | null = null;
+    let childRegistered = false;
+    let childDeployed = false;
+    try {
+      child = await this.getSmartWalletAddress(userAddress, chainId);
+      childRegistered = true;
+      childDeployed = child.isDeployed;
+    } catch (error) {
+      const message = (error as Error).message;
+      if (message !== "NESTED_CHILD_UNREGISTERED") {
+        throw error;
+      }
+    }
+
+    let accountSessionRegistered = false;
+    try {
+      const details = await this.getUserDetails("USDC");
+      accountSessionRegistered = Boolean(details.hasActiveSessionKey);
+    } catch {
+      // Login or profile fetch can fail before first deploy; treat as inactive.
+    }
+
+    let chainSessionReady = false;
+    if (isNestedOwner && childDeployed) {
+      try {
+        chainSessionReady =
+          await this.isNestedChainSessionPermissionsReady(chainId);
+      } catch {
+        // safe-deploy can fail before the child is fully registered; treat as inactive.
+      }
+    }
+
+    const sessionActive = chainSessionReady && accountSessionRegistered;
+
+    let hasPortfolioBalance = false;
+    if (childRegistered) {
+      try {
+        const portfolio = await this.getPortfolio(userAddress);
+        hasPortfolioBalance = portfolioHasWithdrawableBalance(
+          portfolio.portfolio,
+        );
+      } catch {
+        // Portfolio is optional for the deploy/register steps.
+      }
+    }
+
+    const status = buildNestedSafeOnboardingStatus(
+      {
+        isNestedOwner,
+        childRegistered,
+        childDeployed,
+        sessionActive:
+          sessionActive && childDeployed && childRegistered,
+        hasPortfolioBalance,
+      },
+      child,
+    );
+
+    return {
+      success: true,
+      userAddress,
+      chainId,
+      status,
+    };
+  }
+
+  /**
    * Deploy Safe Smart Wallet for a user
    *
-   * @deprecated Prefer {@link ZyfaiSDK.sendDeposit}. Predeployed Safes and session keys are
-   * managed automatically on first deposit. This method remains available for
-   * legacy flows.
+   * Not needed for a predeployed (pool) wallet: {@link ZyfaiSDK.sendDeposit} deploys the Safe and
+   * enables the agent session on first deposit. Required for an owner that is not predeployed —
+   * a contract owner such as a nested Safe, or a legacy self-deployed wallet — where `sendDeposit`
+   * calls this method internally.
    *
    * @see {@link ZyfaiSDK.sendDeposit}
    *
@@ -1278,16 +1857,16 @@ export class ZyfaiSDK {
    * @param userAddress - User's EOA address (the connected EOA, not the smart wallet address)
    * @param chainId - Target chain ID
    * @param strategy - Optional strategy selection: "conservative" (default), "aggressive" or "yieldmaxxing"
-   * @param createSessionKey - If true, automatically creates a session key after deployment (default: false)
+   * @param createSessionKey - For EOA owners, if true, creates a session key after deployment (default: false). Nested Safe owners always register the session after deploy.
    * @returns Deployment response with Safe address and transaction hash
    *
    * @example
    * ```typescript
-   * // Preferred: sendDeposit handles predeployed wallet onboarding
+   * // Preferred: sendDeposit handles onboarding for every owner type
    * const sent = await sdk.sendDeposit(userAddress, 8453, amount, "USDC");
    * await sdk.waitForDepositCredit(sent.registration.id, 8453);
    *
-   * // Legacy: deploy with default conservative strategy
+   * // Explicit: deploy with default conservative strategy
    * await sdk.deploySafe(userAddress, 8453);
    * ```
    */
@@ -1297,7 +1876,6 @@ export class ZyfaiSDK {
     strategy?: Strategy,
     createSessionKey?: boolean,
   ): Promise<DeploySafeResponse> {
-    this.warnDeprecatedOnboardingMethod("deploySafe");
     try {
       // Validate inputs
       if (!userAddress) {
@@ -1310,6 +1888,8 @@ export class ZyfaiSDK {
 
       // Ensure user is authenticated (required for safe-deploy endpoint)
       await this.authenticateUser();
+      this.assertConnectedUser(userAddress);
+      this.warnPredeployedOnboardingMethod("deploySafe");
 
       // Predeployed (pool) wallets are already deployed with the agent session
       // enabled by the pool. Never derive an address or send a deploy tx for
@@ -1345,18 +1925,27 @@ export class ZyfaiSDK {
 
       const walletClient = this.getWalletClient(chainId);
       const chainConfig = getChainConfig(chainId, this.rpcUrls);
-
-      // Check if Safe is already deployed before attempting deployment
-      const safeAddress = await getDeterministicSafeAddress({
-        safeOwnerAddress: userAddress as Address,
-        chain: chainConfig.chain,
-        publicClient: chainConfig.publicClient,
-      });
-
-      const alreadyDeployed = await isSafeDeployed(
-        safeAddress,
+      const ownerAccountType = await getAccountType(
+        userAddress as Address,
         chainConfig.publicClient,
       );
+      const nestedSafeOwner = ownerAccountType === "Safe";
+      const registerSession = nestedSafeOwner || Boolean(createSessionKey);
+
+      // Nested children are assigned by safe-deploy, not the local CREATE2
+      // address. Prefer the registered wallet so a second deploySafe is a no-op.
+      const safeAddress = await this.getSafeAddressFor(userAddress, chainId);
+      if (!safeAddress && !nestedSafeOwner) {
+        throw new Error(
+          ownerAccountType === "EOA"
+            ? "For nested deploy, connect WalletConnect as the parent Safe contract address, not the owner EOA."
+            : "Smart wallet address is not available",
+        );
+      }
+
+      const alreadyDeployed = safeAddress
+        ? await isSafeDeployed(safeAddress, chainConfig.publicClient)
+        : false;
 
       // Verify that userAddress is an EOA (only if not already deployed to save RPC calls)
       // if (!alreadyDeployed) {
@@ -1372,12 +1961,27 @@ export class ZyfaiSDK {
       //   }
       // }
 
-      // If already deployed, patch protocols and optionally (re)create a session key.
-      if (alreadyDeployed) {
+      // If already deployed, sign any remaining emissary and v1 enable userOp,
+      // then patch protocols and the session key.
+      if (alreadyDeployed && safeAddress) {
+        let enableTxHash = "0x0";
+        if (!this.isPredeployed) {
+          const enabled = await deploySafeAccount({
+            owner: walletClient,
+            safeOwnerAddress: userAddress as Address,
+            chain: chainConfig.chain,
+            publicClient: chainConfig.publicClient,
+            chainId,
+            httpClient: this.httpClient,
+            strategy: strategy ? toInternalStrategy(strategy) : "safe_strategy",
+            childSafeAddress: safeAddress,
+          });
+          enableTxHash = enabled.txHash || "0x0";
+        }
         await this.updateUserProtocols(strategy);
 
         let sessionKeyCreated = false;
-        if (createSessionKey) {
+        if (registerSession) {
           try {
             await this.createSessionKey(userAddress, chainId);
             sessionKeyCreated = true;
@@ -1391,7 +1995,7 @@ export class ZyfaiSDK {
         return {
           success: true,
           safeAddress,
-          txHash: "0x0",
+          txHash: enableTxHash,
           status: "deployed",
           sessionKeyCreated,
         };
@@ -1409,6 +2013,7 @@ export class ZyfaiSDK {
         chainId,
         httpClient: this.httpClient,
         strategy: internalStrategy,
+        childSafeAddress: safeAddress ?? undefined,
       });
 
       // Reset session key status since deploying a new Safe invalidates
@@ -1426,16 +2031,38 @@ export class ZyfaiSDK {
         );
       }
 
+      if (nestedSafeOwner) {
+        await this.registerNestedChildProfile(
+          deploymentResult.safeAddress,
+          chainId,
+          strategy,
+        );
+      }
+
       await this.updateUserProtocols(strategy);
 
-      // Optionally create session key after deployment
+      // The install userOp runs before smartWallet is stored, so the enable calls
+      // cannot be built yet. A second owner-signed userOp enables the emissary
+      // session and the v1 permission.
+      if (!this.isPredeployed && !nestedSafeOwner) {
+        await deploySafeAccount({
+          owner: walletClient,
+          safeOwnerAddress: userAddress as Address,
+          chain: chainConfig.chain,
+          publicClient: chainConfig.publicClient,
+          chainId,
+          httpClient: this.httpClient,
+          strategy: internalStrategy,
+          childSafeAddress: deploymentResult.safeAddress,
+        });
+      }
+
       let sessionKeyCreated = false;
-      if (createSessionKey) {
+      if (registerSession) {
         try {
           await this.createSessionKey(userAddress, chainId);
           sessionKeyCreated = true;
         } catch (sessionKeyError) {
-          // Log the error but don't fail deployment
           console.warn(
             "Failed to create session key after Safe deployment:",
             (sessionKeyError as Error).message,
@@ -1452,10 +2079,7 @@ export class ZyfaiSDK {
       };
     } catch (error) {
       console.error("Safe deployment failed:", error);
-      throw new Error(
-        `Safe deployment failed: ${(error as Error).message}. ` +
-          `deploySafe() is deprecated — prefer sendDeposit() for predeployed wallet onboarding.`,
-      );
+      throw new Error(`Safe deployment failed: ${(error as Error).message}`);
     }
   }
 
@@ -1463,9 +2087,10 @@ export class ZyfaiSDK {
    * Create session key with auto-fetched configuration from Zyfai API
    * This is the simplified method that automatically fetches session configuration
    *
-   * @deprecated Prefer {@link ZyfaiSDK.sendDeposit}. Predeployed wallets already have the
-   * agent session enabled; session activation is handled after first deposit.
-   * This method remains available for legacy flows.
+   * Not needed for a predeployed (pool) wallet: its agent session is already enabled on-chain and
+   * {@link ZyfaiSDK.sendDeposit} records it after the first deposit. Required for an owner that is
+   * not predeployed — a contract owner such as a nested Safe, or a legacy self-deployed wallet —
+   * where `sendDeposit` calls this method internally.
    *
    * @see {@link ZyfaiSDK.sendDeposit}
    *
@@ -1477,11 +2102,11 @@ export class ZyfaiSDK {
    *
    * @example
    * ```typescript
-   * // Preferred: sendDeposit handles session onboarding for predeployed wallets
+   * // Preferred: sendDeposit handles session onboarding for every owner type
    * const sent = await sdk.sendDeposit(userAddress, 8453, amount, "USDC");
    * await sdk.waitForDepositCredit(sent.registration.id, 8453);
    *
-   * // Legacy:
+   * // Explicit:
    * const result = await sdk.createSessionKey(userAddress, 8453);
    * ```
    */
@@ -1489,11 +2114,12 @@ export class ZyfaiSDK {
     userAddress: string,
     chainId: SupportedChainId,
   ): Promise<SessionKeyResponse> {
-    this.warnDeprecatedOnboardingMethod("createSessionKey");
     try {
       // Authenticate to ensure user exists and JWT token is available
       // This also stores the userId and hasActiveSessionKey from the login response
       await this.authenticateUser();
+      this.assertConnectedUser(userAddress);
+      this.warnPredeployedOnboardingMethod("createSessionKey");
 
       // Get userId from authentication (stored during login)
       if (!this.authenticatedUserId) {
@@ -1513,6 +2139,14 @@ export class ZyfaiSDK {
             "Predeployed wallet: agent session is managed by the backend",
           alreadyActive: true,
         };
+      }
+
+      // Contract-owner permissions are chain-specific. Do not short circuit
+      // based on an account-level flag or fetch the legacy EOA configuration.
+      const nestedChain = getChainConfig(chainId, this.rpcUrls);
+      if (await getAccountType(userAddress as Address, nestedChain.publicClient) === "Safe") {
+        await assertParentSafeDeployedOnChain(userAddress as Address, nestedChain.publicClient, chainId);
+        return this.registerNestedIntentSessionKey(userAddress, chainId);
       }
 
       // Check if user already has an active session key (from login response)
@@ -1567,9 +2201,13 @@ export class ZyfaiSDK {
         chainConfig.publicClient,
       );
 
+      if (accountType !== "EOA") {
+        throw new Error("Unable to establish EOA session account type");
+      }
+
       const signingParams: SigningParams = {
         permitGenericPolicy,
-        ignoreSecurityAttestations: accountType === "Safe",
+        ignoreSecurityAttestations: false,
       };
 
       // Sign the session key with derived signing params
@@ -1603,14 +2241,14 @@ export class ZyfaiSDK {
       };
     } catch (error) {
       throw new Error(
-        `Failed to create session key: ${(error as Error).message}. ` +
-          `createSessionKey() is deprecated — prefer sendDeposit() for predeployed wallet onboarding.`,
+        `Failed to create session key: ${(error as Error).message}`,
       );
     }
   }
 
   /**
-   * Internal method to sign session key
+   * Internal method to sign session key for an EOA owner.
+   * Nested Safe owners register through {@link registerNestedIntentSessionKey}.
    * @private
    */
   private async signSessionKey(
@@ -1635,17 +2273,13 @@ export class ZyfaiSDK {
 
       const walletClient = this.getWalletClient();
       const chainConfig = getChainConfig(chainId, this.rpcUrls);
-
-      // Check if the user address is a Safe
-      const accountType = await getAccountType(
-        userAddress as Address,
-        chainConfig.publicClient,
+      await this.hydrateSessionWallet();
+      const childSafeAddress = await this.getSafeAddressFor(
+        userAddress,
+        chainId,
       );
-
-      if (accountType !== "EOA") {
-        throw new Error(
-          `Invalid account type for ${userAddress}. Must be an EOA.`,
-        );
+      if (!childSafeAddress) {
+        throw new Error("Child smart wallet address is not available");
       }
 
       // Get unique chain IDs from sessions and create public clients for each
@@ -1661,6 +2295,7 @@ export class ZyfaiSDK {
         {
           owner: walletClient,
           safeOwnerAddress: userAddress as Address,
+          childSafeAddress: childSafeAddress as Address,
           chain: chainConfig.chain,
           publicClient: chainConfig.publicClient,
         },
@@ -1712,7 +2347,7 @@ export class ZyfaiSDK {
       for (const asset of getManagedAssets()) {
         try {
           // Each asset is only patched on the chains it actually exists on
-          // (EURC skips Arbitrum, NVDAc is Base-only).
+          // (EURC skips Arbitrum, NVDAc is Base-only, WBTC skips Base).
           await this.updateUserProtocolsForAsset(
             asset,
             getAssetChainIds(asset),
@@ -1790,12 +2425,20 @@ export class ZyfaiSDK {
     const mandateChainId =
       chains.find((c) => !existingChains.includes(c)) ?? chains[0];
 
+    const autoSelectNewVaults = shouldDefaultAutoSelectNewVaults({
+      requestedStrategy: strategy,
+      hasChains: existingChains.length > 0,
+      hasProtocols: (userDetails.protocols?.length ?? 0) > 0,
+    });
+
     return await this.persistDiscoveredAssetProfile(
       asset,
       effectiveChains as SupportedChainId[],
       withPools,
       strategy,
       mandateChainId,
+      existingChains,
+      autoSelectNewVaults,
     );
   }
 
@@ -1809,6 +2452,8 @@ export class ZyfaiSDK {
     withPools: string[],
     strategy?: Strategy,
     agentDepositChainId?: SupportedChainId,
+    existingChains: number[] = [],
+    autoSelectNewVaults = false,
   ): Promise<UpdateUserProfileResponse> {
     const internalAsset = convertAssetInternally(asset);
     const assetSettings: Record<string, unknown> = {
@@ -1818,15 +2463,30 @@ export class ZyfaiSDK {
     if (strategy !== undefined) {
       assetSettings.rebalanceStrategy = toInternalStrategy(strategy);
     }
+    if (autoSelectNewVaults) {
+      assetSettings.autoSelectProtocols = true;
+    }
+
+    const configureProfile = () =>
+      this.updateUserProfile({
+        asset,
+        protocols: withPools,
+        chains: effectiveChains,
+        ...(strategy !== undefined && { strategy }),
+        ...(autoSelectNewVaults && { autoSelectProtocols: true }),
+      });
 
     if (this.sessionChannel === "agent") {
-      // Agent channel uses deposit-setup (deposit scope) for first-chain defaults
-      // instead of configure-scoped PATCH /users/me.
       const chainId =
         agentDepositChainId ??
         effectiveChains[effectiveChains.length - 1] ??
         effectiveChains[0];
-      await this.httpClient.post<{ data: { applied: boolean } }>(
+
+      if (existingChains.includes(chainId)) {
+        return await configureProfile();
+      }
+
+      const setupResult = await this.httpClient.post<{ applied: boolean }>(
         ENDPOINTS.AGENT_DEPOSIT_SETUP,
         {
           asset,
@@ -1837,15 +2497,15 @@ export class ZyfaiSDK {
           },
         },
       );
+      if (!setupResult.applied) {
+        throw new Error(
+          `Agent deposit setup did not apply for ${asset} on chain ${chainId}.`,
+        );
+      }
       return await this.getUserDetails(asset);
     }
 
-    return await this.updateUserProfile({
-      asset,
-      protocols: withPools,
-      chains: effectiveChains,
-      ...(strategy !== undefined && { strategy }),
-    });
+    return await configureProfile();
   }
 
   /**
@@ -1865,7 +2525,9 @@ export class ZyfaiSDK {
    * @param params.asset - Asset to configure
    * @param params.strategy - Strategy to apply; defaults to the one already
    *   stored for this asset (`"conservative"` on a fresh account), which lets
-   *   you recompute a protocol list without changing the strategy
+   *   you recompute a protocol list without changing the strategy. Passing a
+   *   strategy also opts the asset into vaults added later. Omitting it does
+   *   not change that opt-in.
    * @param params.chains - Chains to enable. Defaults to every chain the asset
    *   exists on. **Additive**: chains already enabled are kept, so this cannot
    *   be used to disable one.
@@ -1933,7 +2595,8 @@ export class ZyfaiSDK {
    * Apply a strategy and auto-select matching protocols for one or all managed
    * assets ({@link getManagedAssets}). Prefer this over
    * {@link updateUserProfile} when changing strategy so protocols stay aligned
-   * with the tier (including `yieldmaxxing` async venues).
+   * with the tier (including `yieldmaxxing` async venues). The chosen strategy
+   * also opts those assets into vaults added later.
    *
    * @group Portfolio and execution
    */
@@ -2135,14 +2798,16 @@ export class ZyfaiSDK {
   }
 
   /**
-   * Transfer funds from the connected EOA to the user's Safe and register the deposit.
+   * Deposit a collateral token the wallet already holds into the Safe.
    *
    * @remarks
-   * Execution API + on-chain ERC-20 `transfer`. Confirms the transaction, then calls
-   * {@link ZyfaiSDK.logDeposit}. Pair with {@link ZyfaiSDK.waitForDepositCredit} for
-   * investable balance. Custom-wallet flows: {@link ZyfaiSDK.buildDepositTransfer},
-   * {@link ZyfaiSDK.logDeposit}, {@link ZyfaiSDK.getDepositStatus}.
+   * Use this when the connected wallet holds the strategy collateral on the
+   * deposit chain. {@link ZyfaiSDK.sendDeposit} calls this automatically in
+   * that case. A different token uses {@link ZyfaiSDK.sendSwapDeposit}.
    *
+   * Eligible first deposits sign an ERC-2612 permit and the backend sponsors and
+   * registers the pull. Other direct deposits confirm an ERC-20 transfer and
+   * call {@link ZyfaiSDK.logDeposit}.
    * Requires {@link ZyfaiSDK.connectAccount}. Pass the **EOA** as `userAddress`.
    *
    * @group Deposits and withdrawals
@@ -2150,25 +2815,40 @@ export class ZyfaiSDK {
    * @param userAddress - Owner EOA (not the Safe)
    * @param chainId - Chain for the transfer
    * @param amount - Amount in least units (string integer)
-   * @param asset - Asset symbol (`USDC`, `WETH`, `EURC`, `NVDAc`)
+   * @param asset - Collateral symbol (`USDC`, `WETH`, `EURC`, `USDT`, `PYUSD`, `NVDAc`, `WBTC`)
    * @param strategy - Optional first-deposit {@link Strategy}
-   * @returns Transfer receipt and deposit registration (not yet credited until polled)
+   * @returns Transfer receipt and deposit registration
    *
-   * @throws If validation fails, minimum portfolio is not met, Safe is unavailable, or transfer/register fails
+   * @throws If validation fails, the minimum portfolio is not met, the Safe is unavailable, or transfer/register fails
+   *
+   * @see {@link ZyfaiSDK.sendDeposit}
    *
    * @example
    * ```typescript
    * await sdk.connectAccount(provider);
-   * const sent = await sdk.sendDeposit(eoa, 8453, "10000000", "USDC", "conservative");
-   * await sdk.waitForDepositCredit(sent.registration.id, 8453);
+   * const sent = await sdk.sendDirectDeposit(eoa, 8453, "10000000", "USDC", "conservative");
+   * await sdk.waitForDepositPosition(sent.registration.id, 8453);
    * ```
    */
-  async sendDeposit(
+  async sendDirectDeposit(
     userAddress: string,
     chainId: SupportedChainId,
     amount: string,
     asset: string,
     strategy?: Strategy,
+    onSafeProposal?: (reference: NestedSafeDepositReference) => void | Promise<void>,
+  ): Promise<DepositResponse> {
+    return this.sendCollateralDeposit(userAddress, chainId, amount, asset, strategy, true, onSafeProposal);
+  }
+
+  private async sendCollateralDeposit(
+    userAddress: string,
+    chainId: SupportedChainId,
+    amount: string,
+    asset: string,
+    strategy: Strategy | undefined,
+    allowPermit: boolean,
+    onSafeProposal?: (reference: NestedSafeDepositReference) => void | Promise<void>,
   ): Promise<DepositResponse> {
     try {
       if (!userAddress) {
@@ -2185,7 +2865,7 @@ export class ZyfaiSDK {
 
       if (!asset) {
         throw new Error(
-          "Asset is required (USDC, WETH, EURC, USDT, PYUSD, or NVDAc)",
+          "Asset is required (USDC, WETH, EURC, USDT, PYUSD, NVDAc, or WBTC)",
         );
       }
 
@@ -2236,15 +2916,42 @@ export class ZyfaiSDK {
         await this.authenticateUser();
       }
 
+      this.assertConnectedUser(userAddress);
+      if (!this.signer && walletClient.chain?.id !== chainId) {
+        throw new Error("Switch the connected wallet to the deposit chain and reconnect");
+      }
+
       // Get Safe address (predeployed wallets use the backend-assigned
       // address; they are never derived from the EOA).
       await this.hydrateSessionWallet();
-      const safeAddress = await this.getSafeAddressFor(userAddress, chainId);
+      let safeAddress = await this.getSafeAddressFor(userAddress, chainId);
+      const amountBigInt = BigInt(amount);
+
+      const ownerType = await getAccountType(
+        userAddress as Address,
+        chainConfig.publicClient,
+      );
+      if (ownerType !== "EOA" && ownerType !== "Safe") {
+        // Either a contract that is not a Safe, or the code read failed. Both
+        // leave the routing undecided, and falling through would send the
+        // transfer down the EOA path.
+        throw new Error(
+          `Could not resolve the account type of ${userAddress} on chain ${chainId}: ` +
+            `it is neither an EOA nor a Safe, or the RPC read failed. No deposit was sent.`,
+        );
+      }
+
+      // A fresh contract owner has no deterministic child address. The execution
+      // API assigns it during deployment; never attempt a transfer before that.
+      let nestedOnboarded = false;
+      if (!safeAddress && ownerType === "Safe" && !this.isPredeployed) {
+        await this.ensureNestedOwnerReadyForDeposit(userAddress, chainId, strategy);
+        safeAddress = await this.getSafeAddressFor(userAddress, chainId);
+        nestedOnboarded = true;
+      }
       if (!safeAddress) {
         throw new Error("Smart wallet address is not available");
       }
-
-      const amountBigInt = BigInt(amount);
 
       const [isDeployed, currentSafeBalance] = await Promise.all([
         isSafeDeployed(safeAddress, chainConfig.publicClient),
@@ -2260,13 +2967,18 @@ export class ZyfaiSDK {
       ]).then(([deployed, balance]) => [deployed, balance] as const);
 
       if (!isDeployed) {
-        // Predeployed (pool) wallets are only deployed on the chains they've been onboarded to;
-        // others are counterfactual. The ERC20 transfer below lands on the counterfactual address
-        // even before it has code, and the backend deploys + hands over the chain when we log the
-        // deposit (report-deposit deploys-on-first-deposit) — so we no longer force a separate
-        // deployOnChains round-trip here. Legacy wallets can't be used counterfactually (they need
-        // their own userOp-signed deploySafe), so keep failing for them.
-        if (!(this.isPredeployed && this.isConnectedUser(userAddress))) {
+        if (ownerType === "Safe" && !this.isPredeployed && !nestedOnboarded) {
+          await assertParentSafeDeployedOnChain(
+            userAddress as Address,
+            chainConfig.publicClient,
+            chainId,
+          );
+          await this.ensureNestedOwnerReadyForDeposit(
+            userAddress,
+            chainId,
+            strategy,
+          );
+        } else if (!(this.isPredeployed && this.isConnectedUser(userAddress))) {
           throw new Error(
             `Safe not available for ${userAddress} on chain ${chainId}.`,
           );
@@ -2301,6 +3013,80 @@ export class ZyfaiSDK {
         }
       }
 
+      if (ownerType === "Safe" && isDeployed && !nestedOnboarded) {
+        await assertParentSafeDeployedOnChain(
+          userAddress as Address,
+          chainConfig.publicClient,
+          chainId,
+        );
+        await this.ensureNestedOwnerReadyForDeposit(
+          userAddress,
+          chainId,
+          strategy,
+        );
+      }
+
+      if (allowPermit && this.isPredeployed && this.isConnectedUser(userAddress)) {
+        const sponsored = await this.sendFirstPermitDeposit({
+          owner: getAddress(userAddress),
+          safe: safeAddress,
+          chainId,
+          token: getAddress(token),
+          amount: amountBigInt,
+        });
+        if (sponsored) return sponsored;
+      }
+
+      if (ownerType === "Safe") {
+        // A new deposit is always a new proposal. Never infer identity from amount.
+        const proposed = await walletClient.writeContract({
+          address: token as Address,
+          abi: erc20TransferWriteAbi(assetSymbol),
+          functionName: "transfer",
+          args: [safeAddress, amountBigInt],
+          chain: chainConfig.chain,
+          account: walletClient.account!,
+        });
+        const reference: NestedSafeDepositReference = {
+          userAddress: getAddress(userAddress as Address),
+          chainId,
+          amount,
+          asset: assetSymbol,
+          childSafe: safeAddress,
+          proposalHash: proposed,
+        };
+        try {
+          await onSafeProposal?.(reference);
+        } catch (error) {
+          throw new Error(`Safe proposal ${proposed} was submitted; persist its reference and resumeNestedSafeDeposit instead of sending again: ${thrownMessage(error)}`);
+        }
+        const executedHash = await waitForExactSafeDepositExecution({
+          parentSafe: reference.userAddress,
+          childSafe: safeAddress,
+          chainId,
+          tokenAddress: token as Address,
+          amount: amountBigInt,
+          proposalHash: proposed,
+          publicClient: chainConfig.publicClient,
+        });
+
+        const registration = await this.registerDeposit(
+          chainId,
+          executedHash,
+          amount,
+          token,
+        );
+
+        return {
+          success: true,
+          txHash: executedHash,
+          smartWallet: safeAddress,
+          amount: amountBigInt.toString(),
+          route: "direct",
+          registration,
+        };
+      }
+
       const txHash = await walletClient.writeContract({
         address: token as Address,
         abi: erc20TransferWriteAbi(assetSymbol),
@@ -2310,7 +3096,6 @@ export class ZyfaiSDK {
         account: walletClient.account!,
       });
 
-      // Wait for transaction confirmation
       const receipt = await chainConfig.publicClient.waitForTransactionReceipt({
         hash: txHash,
       });
@@ -2331,11 +3116,782 @@ export class ZyfaiSDK {
         txHash,
         smartWallet: safeAddress,
         amount: amountBigInt.toString(),
+        route: "direct",
         registration,
       };
     } catch (error) {
       throw new Error(`Deposit failed: ${(error as Error).message}`);
     }
+  }
+
+  /**
+   * Read the current first-deposit permit intent after a pending or interrupted deposit.
+   *
+   * @remarks
+   * Uses the execution API and the SIWE session from {@link ZyfaiSDK.connectAccount}.
+   * A registered intent provides the deposit id for {@link ZyfaiSDK.getDepositStatus}.
+   *
+   * @group Deposits and withdrawals
+   *
+   * @param userAddress - Authenticated EOA
+   * @returns The latest permit intent, or null when no intent exists
+   * @throws If the address differs from the authenticated EOA or the request fails
+   *
+   * @example
+   * ```typescript
+   * const intent = await sdk.getFirstPermitDepositStatus(eoa);
+   * if (intent?.depositId) await sdk.waitForDepositCredit(intent.depositId, intent.chainId);
+   * ```
+   */
+  async getFirstPermitDepositStatus(
+    userAddress: string,
+  ): Promise<FirstPermitDepositStatus | null> {
+    if (!this.sessionEoa || !isAddressEqual(getAddress(userAddress), this.sessionEoa)) {
+      throw new Error("userAddress does not match authenticated session EOA");
+    }
+    return (await this.getFirstPermitDepositAvailability()).intent;
+  }
+
+  private async getFirstPermitDepositAvailability(chainId?: number): Promise<FirstPermitDepositAvailability> {
+    try {
+      return await this.httpClient.get<FirstPermitDepositAvailability>(
+        ENDPOINTS.FIRST_PERMIT_DEPOSIT,
+        chainId != null ? { params: { chainId } } : undefined,
+      );
+    } catch (error) {
+      // Older execution APIs respond with 404 when this route is absent. Treat
+      // any 404 as "permits unavailable" so sendDeposit falls back to transfer.
+      if (error instanceof Error && "status" in error && error.status === 404) {
+        return { enabledTokens: [], intent: null };
+      }
+      throw error;
+    }
+  }
+
+  private async sendFirstPermitDeposit(
+    request: FirstPermitDepositRequest,
+  ): Promise<DepositResponse | null> {
+    const { enabledTokens, intent, permitPreferred } = await this.getFirstPermitDepositAvailability(request.chainId);
+    let id: string;
+    let accepted: FirstPermitDepositStatus | null;
+    if (intent?.status === "queued" || intent?.status === "submitted") {
+      if (!matchesFirstPermitDeposit(intent, request)) {
+        throw new Error(`First permit deposit ${intent.id} is already pending for a different deposit`);
+      }
+      id = intent.id;
+      accepted = intent;
+    } else {
+      const { owner, chainId, token, amount } = request;
+      // A spendable native balance makes the API refuse the permit. Pay gas with a transfer.
+      if (permitPreferred === false) return null;
+      if (!enabledTokens.includes(`${chainId}:${token.toLowerCase()}`)) return null;
+      const prepared = await this.httpClient.post<PreparedFirstPermitDeposit | null>(
+        ENDPOINTS.FIRST_PERMIT_DEPOSIT_PREPARE,
+        { owner, chainId, token, amount: amount.toString() },
+      );
+      if (!prepared) return null;
+
+      const message = validateFirstPermit(prepared, request);
+      const currentWallet = this.getWalletClient();
+      const wallet = currentWallet.chain?.id === chainId
+        ? currentWallet
+        : await this.walletClientForOrigin(chainId);
+      const signature = await wallet.signTypedData({
+        account: wallet.account!,
+        domain: prepared.domain,
+        types: firstPermitTypes,
+        primaryType: "Permit",
+        message,
+      });
+      id = prepared.id;
+      try {
+        accepted = await this.httpClient.post<FirstPermitDepositStatus>(
+          ENDPOINTS.FIRST_PERMIT_DEPOSIT_SUBMIT(id),
+          { signature },
+        );
+      } catch (error) {
+        // A lost response may still mean the backend accepted the signature.
+        accepted = await this.getFirstPermitDepositStatus(owner).catch(() => null);
+        if (accepted?.id !== id || accepted.status === "prepared") {
+          throw new Error(
+            `Could not confirm first permit deposit ${id}. Check getFirstPermitDepositStatus before retrying: ${thrownMessage(error)}`,
+          );
+        }
+      }
+    }
+
+    let status: FirstPermitDepositStatus | null = accepted;
+    const { value: registered } = await pollUntil(async () => {
+      const current = status ?? await this.getFirstPermitDepositStatus(request.owner);
+      status = null;
+      if (current?.id !== id || !matchesFirstPermitDeposit(current, request)) {
+        throw new Error(`Unable to resolve first permit deposit ${id}. Check getFirstPermitDepositStatus before retrying.`);
+      }
+      if (current.status === "failed") {
+        throw new Error(`First permit deposit ${id} failed`);
+      }
+      return current;
+    }, (current) => current.status === "registered", {
+      intervalMs: 3_000,
+      label: `first permit deposit ${id} registration. Check getFirstPermitDepositStatus before retrying`,
+    });
+    if (!registered.txHash || !registered.depositId) {
+      throw new Error(`First permit deposit ${id} is missing its registration. Check getFirstPermitDepositStatus before retrying.`);
+    }
+    return {
+      success: true,
+      txHash: registered.txHash,
+      smartWallet: request.safe,
+      amount: registered.amount,
+      route: "direct",
+      registration: await this.getDepositStatus(registered.depositId),
+    };
+  }
+
+  /**
+   * Fund the Safe with a collateral the wallet already holds, or swap another token into it.
+   *
+   * @remarks
+   * The positional call deposits the collateral on `chainId`. Eligible first
+   * deposits use a sponsored ERC-2612 permit. Other direct deposits use a wallet
+   * transfer. If a permit submission is interrupted, check
+   * {@link ZyfaiSDK.getFirstPermitDepositStatus} before starting another deposit.
+   *
+   * The object form spends `spendToken`. When that token is the destination
+   * collateral on `chainId`, this is a direct deposit. Any other token is
+   * quoted through Relay and delivered as `asset`. Same-chain native ETH into
+   * WETH is wrapped in the wallet, because Relay rejects that pair.
+   * Optional `slippageBps` on a swap defaults to 200 (max 500) and is fixed
+   * when the funding order is created.
+   *
+   * Requires {@link ZyfaiSDK.connectAccount}. Pass the **EOA** as `userAddress`.
+   * Follow with {@link ZyfaiSDK.waitForDepositPosition} when the caller should
+   * wait until the deposit is allocated.
+   *
+   * @group Deposits and withdrawals
+   *
+   * @param userAddress - Owner EOA, or a {@link SendDepositParams} object
+   * @param chainId - Deposit chain when using the positional form
+   * @param amount - Least units of the token being spent
+   * @param asset - Collateral that should land in the Safe
+   * @param strategy - Optional first-deposit {@link Strategy}
+   * @returns Transfer receipt and deposit registration
+   *
+   * @throws If the route cannot be quoted, the transfer fails, or registration fails
+   *
+   * @example
+   * ```typescript
+   * await sdk.connectAccount(provider);
+   * // Wallet already holds USDC on Base.
+   * const direct = await sdk.sendDeposit(eoa, 8453, "10000000", "USDC");
+   *
+   * // Wallet holds a different token. Relay delivers USDC to the Safe.
+   * const swapped = await sdk.sendDeposit({
+   *   userAddress: eoa,
+   *   chainId: 8453,
+   *   asset: "USDC",
+   *   amount: "1000000000000000000",
+   *   spendToken: "0xTokenOnBase",
+   * });
+   * await sdk.waitForDepositPosition(swapped.registration.id, 8453);
+   * ```
+   */
+  async sendDeposit(
+    userAddress: string,
+    chainId: SupportedChainId,
+    amount: string,
+    asset: string,
+    strategy?: Strategy,
+  ): Promise<DepositResponse>;
+  async sendDeposit(params: SendDepositParams): Promise<DepositResponse>;
+  async sendDeposit(
+    userAddressOrParams: string | SendDepositParams,
+    chainId?: SupportedChainId,
+    amount?: string,
+    asset?: string,
+    strategy?: Strategy,
+  ): Promise<DepositResponse> {
+    if (typeof userAddressOrParams !== "string") {
+      return this.sendRoutedDeposit(userAddressOrParams);
+    }
+    if (chainId === undefined || amount === undefined || asset === undefined) {
+      throw new Error(
+        "Deposit failed: chainId, amount, and asset are required",
+      );
+    }
+    return this.sendDirectDeposit(
+      userAddressOrParams,
+      chainId,
+      amount,
+      asset,
+      strategy,
+    );
+  }
+
+  /**
+   * Resume one specific parent Safe deposit without proposing another transfer.
+   * Persist the reference supplied by sendDeposit's onSafeProposal callback.
+   *
+   * @group Deposits and withdrawals
+   */
+  async resumeNestedSafeDeposit(reference: NestedSafeDepositReference): Promise<DepositResponse> {
+    const { userAddress, chainId, childSafe, proposalHash, asset, amount } = reference;
+    if (!isSupportedChain(chainId)) throw new Error("Unsupported deposit chain");
+    if (!/^0x[0-9a-fA-F]{64}$/.test(proposalHash)) throw new Error("Invalid proposal hash");
+    await this.authenticateUser();
+    if (!this.isConnectedUser(userAddress) || (this.sessionEoa && !isAddressEqual(this.sessionEoa, userAddress))) {
+      throw new Error("Deposit reference does not match the authenticated parent");
+    }
+    await this.hydrateSessionWallet();
+    const resolved = await this.getSafeAddressFor(userAddress, chainId);
+    if (!resolved || !isAddressEqual(resolved, childSafe)) throw new Error("Deposit reference does not match the registered child");
+    const symbol = resolveAssetSymbol(asset);
+    if (!getAssetChainIds(symbol).includes(chainId) || BigInt(amount) <= 0n) throw new Error("Invalid deposit asset or amount");
+    const config = getChainConfig(chainId, this.rpcUrls);
+    const token = getDefaultTokenAddress(chainId, symbol);
+    const txHash = await waitForExactSafeDepositExecution({
+      parentSafe: userAddress, childSafe, chainId, tokenAddress: token as Address,
+      amount: BigInt(amount), proposalHash, publicClient: config.publicClient,
+    });
+    const registration = await this.registerDeposit(chainId, txHash, amount, token);
+    return { success: true, txHash, smartWallet: childSafe, amount, route: "direct", registration };
+  }
+
+  /**
+   * Resolve a deposit without signing.
+   *
+   * @remarks
+   * A collateral the wallet already holds on `chainId` returns `route: "direct"`.
+   * Same-chain native ETH into WETH returns `route: "wrap"`. Any other spend
+   * token returns a Relay review quote (`route: "swap"`). Nothing is signed.
+   * Optional `slippageBps` (default 200, max 500) is stored on that funding
+   * order and reused when the quote is refreshed for signing.
+   *
+   * @group Deposits and withdrawals
+   *
+   * @param params - Destination collateral and optional spend token
+   * @returns The route, and a review quote when a swap is required
+   *
+   * @throws If the spend token or destination collateral is not supported
+   */
+  async quoteDeposit(params: SendDepositParams): Promise<
+    | {
+        route: "direct" | "wrap";
+        asset: string;
+        chainId: SupportedChainId;
+        amount: string;
+      }
+    | ({ route: "swap" } & SwapDepositQuote)
+  > {
+    if (!params.userAddress) throw new Error("User address is required");
+    if (!isSupportedChain(params.chainId)) {
+      throw new Error(`Unsupported chain ID: ${params.chainId}`);
+    }
+    if (!params.amount || BigInt(params.amount) <= 0n) {
+      throw new Error("Valid amount is required");
+    }
+    const route = resolveDepositRoute(params);
+    if (route.kind === "direct" || route.kind === "wrap") {
+      return {
+        route: route.kind,
+        asset: route.asset,
+        chainId: params.chainId,
+        amount: params.amount,
+      };
+    }
+    const quote = await this.quoteSwapDeposit({
+      userAddress: params.userAddress,
+      originChainId: route.originChainId,
+      originCurrency: route.originCurrency,
+      originAmount: params.amount,
+      destinationChainId: params.chainId,
+      destinationAsset: route.destinationAsset,
+      strategy: params.strategy,
+      slippageBps: params.slippageBps,
+    });
+    return { route: "swap", ...quote };
+  }
+
+  /**
+   * Quote a Relay swap that delivers a collateral token to the Safe.
+   *
+   * @remarks
+   * Creates a funding order on the execution API. The connected wallet does
+   * not sign. Pass `orderId` to {@link ZyfaiSDK.sendSwapDeposit} to sign the
+   * refreshed quote, or call {@link ZyfaiSDK.sendDeposit} to quote and sign
+   * in one step.
+   *
+   * Same-chain native ETH into WETH is rejected here. Use {@link ZyfaiSDK.sendDeposit}
+   * with `spendToken: "ETH"`, which wraps in the wallet.
+   *
+   * Optional `slippageBps` defaults to 200 (max 500) and is fixed when this
+   * funding order is created. Sign-time refresh reuses the stored value.
+   *
+   * @group Deposits and withdrawals
+   *
+   * @param params - Origin token, destination collateral, and funding wallet
+   * @returns Review quote. Not yet signed.
+   *
+   * @throws If the server rejects the pair, the amount, or the quote
+   */
+  async quoteSwapDeposit(
+    params: SwapDepositParams,
+  ): Promise<SwapDepositQuote> {
+    this.assertSwapDepositParams(params);
+    await this.authenticateUser();
+    const created = await this.httpClient.post<SwapDepositQuote & { quote?: unknown }>(
+      ENDPOINTS.FUNDING_ORDERS,
+      {
+        originChainId: params.originChainId,
+        destinationChainId: params.destinationChainId,
+        originCurrency: params.originCurrency,
+        originAmount: params.originAmount,
+        destinationAsset: params.destinationAsset.toUpperCase(),
+        fundingWallet: params.userAddress,
+        ...(params.slippageBps != null
+          ? { slippageBps: resolveRelaySlippageBps(params.slippageBps) }
+          : {}),
+      },
+    );
+    return {
+      orderId: created.orderId,
+      status: created.status,
+      spend: created.spend,
+      expectedOutput: created.expectedOutput,
+      minimumOutput: created.minimumOutput,
+      destinationChainId: created.destinationChainId,
+      destinationCurrency: created.destinationCurrency,
+      destinationAsset: params.destinationAsset.toUpperCase(),
+      fees: created.fees ?? [],
+      investEligible: created.investEligible,
+      expiresAt: created.expiresAt ?? null,
+      timeEstimate: created.timeEstimate ?? null,
+    };
+  }
+
+  /**
+   * Read a Relay funding order, including a linked deposit once credit starts.
+   *
+   * @group Deposits and withdrawals
+   *
+   * @param orderId - Id from {@link ZyfaiSDK.quoteSwapDeposit}
+   * @returns Stored order
+   *
+   * @throws If `orderId` is missing
+   */
+  async getSwapDeposit(orderId: string): Promise<SwapDepositOrder> {
+    if (!orderId) throw new Error("Funding order id is required");
+    await this.authenticateUser();
+    return this.httpClient.get<SwapDepositOrder>(ENDPOINTS.FUNDING_ORDER(orderId));
+  }
+
+  /**
+   * Swap or bridge a token into a Zyfai collateral, then register the deposit.
+   *
+   * @remarks
+   * The execution API quotes Relay with the Safe as recipient. This method
+   * refreshes that quote, signs the steps with the connected wallet, waits
+   * for the collateral transfer into the Safe, and calls {@link ZyfaiSDK.logDeposit}.
+   * Credit still requires that verified transfer. A refund or failed fill does
+   * not register a deposit.
+   *
+   * Requires {@link ZyfaiSDK.connectAccount}. Origin chains other than
+   * Ethereum, Base, and Arbitrum need an EIP-1193 wallet that can sign there.
+   *
+   * Optional `slippageBps` defaults to 200 (max 500) and is fixed when the
+   * funding order is created. A later call that passes `orderId` ignores
+   * `slippageBps` and signs the stored order.
+   *
+   * @group Deposits and withdrawals
+   *
+   * @param params - Origin token and destination collateral
+   * @returns Destination transfer and deposit registration
+   *
+   * @throws If the quote, signature, fill, or registration fails, or if
+   * `orderId` names a funding order whose origin or destination differs from
+   * this call
+   *
+   * @see {@link ZyfaiSDK.sendDeposit}
+   *
+   * @example
+   * ```typescript
+   * await sdk.connectAccount(provider);
+   * const sent = await sdk.sendSwapDeposit({
+   *   userAddress: eoa,
+   *   originChainId: 42161,
+   *   originCurrency: "0xaf88d065e77c8cC2239327C5EDb3A432268e5831",
+   *   originAmount: "10000000",
+   *   destinationChainId: 8453,
+   *   destinationAsset: "WETH",
+   * });
+   * ```
+   */
+  async sendSwapDeposit(params: SwapDepositParams): Promise<DepositResponse> {
+    try {
+      this.assertSwapDepositParams(params);
+      await this.authenticateUser();
+      await this.prepareFirstDeposit(params.strategy);
+
+      let orderId: string;
+      let destinationCurrency: string;
+      let storedMinimum: string | null;
+      if (params.orderId) {
+        const existing = await this.getSwapDeposit(params.orderId);
+        assertStoredFundingOrderRoute(existing, params);
+        orderId = existing.id;
+        destinationCurrency = existing.destinationCurrency;
+        storedMinimum = existing.minimumOutput;
+      } else {
+        const created = await this.quoteSwapDeposit(params);
+        orderId = created.orderId;
+        destinationCurrency = created.destinationCurrency;
+        storedMinimum = created.minimumOutput;
+      }
+
+      const signQuote = await this.httpClient.post<{
+        orderId: string;
+        quote: Execute;
+      }>(ENDPOINTS.FUNDING_ORDER_QUOTE(orderId));
+      if (!signQuote.quote) {
+        throw new Error("Relay funding quote is missing from the server response");
+      }
+
+      const minimumOutput = resolveCollateralMinimum(
+        storedMinimum,
+        signQuote.quote,
+      );
+      await this.assertCollateralMinimum(
+        params.userAddress,
+        params.destinationChainId,
+        params.destinationAsset,
+        BigInt(minimumOutput),
+      );
+
+      ensureRelaySdkClient();
+      const walletClient = await this.walletClientForOrigin(params.originChainId);
+      const { data: execution } = await execute({
+        quote: signQuote.quote,
+        wallet: walletClient,
+      });
+
+      const sourceTxHashes = collectRelaySourceTxHashes(
+        execution,
+        params.originChainId,
+      );
+      const destinationFromExecution = collectRelayDestinationTxHashes(
+        execution,
+        params.destinationChainId,
+      );
+      await this.httpClient.post(ENDPOINTS.FUNDING_ORDER_EXECUTION(orderId), {
+        sourceTxHashes: sourceTxHashes.length ? sourceTxHashes : undefined,
+        stepStatus: "submitted",
+      });
+
+      await this.hydrateSessionWallet();
+      const safeAddress = await this.getSafeAddressFor(
+        params.userAddress,
+        params.destinationChainId,
+      );
+      if (!safeAddress) {
+        throw new Error("Smart wallet address is not available");
+      }
+
+      const filled = await this.waitForRelayCreditTx({
+        orderId,
+        destinationChainId: params.destinationChainId,
+        destinationToken: destinationCurrency,
+        recipientSafe: safeAddress,
+        initialCandidates: destinationFromExecution,
+      });
+      const creditAmount = filled.amount.toString();
+
+      const registration = await this.registerDeposit(
+        params.destinationChainId,
+        filled.hash,
+        creditAmount,
+        destinationCurrency,
+      );
+
+      return {
+        success: true,
+        txHash: filled.hash,
+        smartWallet: safeAddress,
+        amount: creditAmount,
+        route: "swap",
+        orderId,
+        registration,
+      };
+    } catch (error) {
+      const message = thrownMessage(error);
+      throw new Error(
+        message.startsWith("Deposit failed:") ? message : `Deposit failed: ${message}`,
+      );
+    }
+  }
+
+  private async sendRoutedDeposit(
+    params: SendDepositParams,
+  ): Promise<DepositResponse> {
+    try {
+      if (!params.userAddress) throw new Error("User address is required");
+      if (!isSupportedChain(params.chainId)) {
+        throw new Error(`Unsupported chain ID: ${params.chainId}`);
+      }
+      if (!params.amount || BigInt(params.amount) <= 0n) {
+        throw new Error("Valid amount is required");
+      }
+      const route = resolveDepositRoute(params);
+      if (route.kind === "direct") {
+        return this.sendDirectDeposit(
+          params.userAddress,
+          params.chainId,
+          params.amount,
+          route.asset,
+          params.strategy,
+          params.onSafeProposal,
+        );
+      }
+      if (route.kind === "wrap") {
+        await this.assertCollateralMinimum(
+          params.userAddress,
+          params.chainId,
+          "WETH",
+          BigInt(params.amount),
+        );
+        await this.wrapNativeEth(params.chainId, params.amount);
+        const sent = await this.sendCollateralDeposit(
+          params.userAddress,
+          params.chainId,
+          params.amount,
+          "WETH",
+          params.strategy,
+          false,
+        );
+        return { ...sent, route: "wrap" };
+      }
+      return this.sendSwapDeposit({
+        userAddress: params.userAddress,
+        originChainId: route.originChainId,
+        originCurrency: route.originCurrency,
+        originAmount: params.amount,
+        destinationChainId: params.chainId,
+        destinationAsset: route.destinationAsset,
+        strategy: params.strategy,
+        slippageBps: params.slippageBps,
+      });
+    } catch (error) {
+      const message = thrownMessage(error);
+      throw new Error(
+        message.startsWith("Deposit failed:")
+          ? message
+          : `Deposit failed: ${message}`,
+      );
+    }
+  }
+
+  /** Portfolio floor used by a direct deposit, applied before a wrap or swap spends. */
+  private async assertCollateralMinimum(
+    userAddress: string,
+    chainId: SupportedChainId,
+    asset: string,
+    amount: bigint,
+  ): Promise<void> {
+    const symbol = Object.keys(ASSET_CONFIGS).find(
+      (key) => key.toLowerCase() === asset.toLowerCase(),
+    );
+    if (!symbol || !getAssetChainIds(symbol).includes(chainId)) return;
+    await this.hydrateSessionWallet();
+    const safeAddress = await this.getSafeAddressFor(userAddress, chainId);
+    if (!safeAddress) {
+      throw new Error("Smart wallet address is not available");
+    }
+    await this.enforceMinimumPortfolioBalance(
+      chainId,
+      symbol as SupportedAsset,
+      amount,
+      safeAddress,
+      userAddress,
+    );
+  }
+
+  private assertSwapDepositParams(params: SwapDepositParams): void {
+    if (!params.userAddress) throw new Error("User address is required");
+    if (!params.originAmount || BigInt(params.originAmount) <= 0n) {
+      throw new Error("Valid origin amount is required");
+    }
+    if (!Number.isInteger(params.originChainId) || params.originChainId <= 0) {
+      throw new Error("Valid origin chain is required");
+    }
+    if (!isSupportedChain(params.destinationChainId)) {
+      throw new Error(`Unsupported chain ID: ${params.destinationChainId}`);
+    }
+    if (!params.originCurrency) throw new Error("Origin token is required");
+    if (!params.destinationAsset) throw new Error("Destination asset is required");
+    if (params.slippageBps != null) {
+      if (
+        !Number.isInteger(params.slippageBps) ||
+        params.slippageBps < 1 ||
+        params.slippageBps > MAX_RELAY_SLIPPAGE_BPS
+      ) {
+        throw new Error(
+          `slippageBps must be an integer from 1 to ${MAX_RELAY_SLIPPAGE_BPS}. Received ${params.slippageBps}.`,
+        );
+      }
+    }
+    if (
+      params.destinationAsset.toUpperCase() === "WETH" &&
+      params.originChainId === params.destinationChainId &&
+      isNativeSpendToken(params.originCurrency)
+    ) {
+      throw new Error(
+        'Same-chain ETH to WETH is a wrap, not a Relay swap. Call sendDeposit with spendToken "ETH".',
+      );
+    }
+  }
+
+  private async walletClientForOrigin(
+    originChainId: number,
+  ): Promise<WalletClient> {
+    if (this.signer) {
+      if (!isSupportedChain(originChainId)) {
+        throw new Error(
+          `Cannot sign a swap from chain ${originChainId} with a private key. Connect an EIP-1193 wallet, or spend from Ethereum, Base, or Arbitrum.`,
+        );
+      }
+      return this.getWalletClient(originChainId);
+    }
+    if (!this.walletClient?.account) {
+      throw new Error("No account connected. Call connectAccount() first");
+    }
+    if (!this.currentProvider?.request) {
+      if (this.walletClient.chain?.id === originChainId) return this.walletClient;
+      throw new Error(
+        `Wallet is on chain ${this.walletClient.chain?.id ?? "unknown"}. Switch it to chain ${originChainId} before this swap.`,
+      );
+    }
+
+    await this.currentProvider.request({
+      method: "wallet_switchEthereumChain",
+      params: [{ chainId: `0x${originChainId.toString(16)}` }],
+    });
+
+    const chain = isSupportedChain(originChainId)
+      ? getChainConfig(originChainId, this.rpcUrls).chain
+      : defineChain({
+          id: originChainId,
+          name: `Chain ${originChainId}`,
+          nativeCurrency: { name: "Ether", symbol: "ETH", decimals: 18 },
+          rpcUrls: { default: { http: ["http://127.0.0.1"] } },
+        });
+    this.walletClient = createWalletClient({
+      account: this.walletClient.account,
+      chain,
+      transport: custom(this.currentProvider),
+    });
+    if (isSupportedChain(originChainId)) {
+      this.currentChainId = originChainId;
+    }
+    return this.walletClient;
+  }
+
+  private async wrapNativeEth(
+    chainId: SupportedChainId,
+    amount: string,
+  ): Promise<void> {
+    const token = getDefaultTokenAddress(chainId, "WETH");
+    const walletClient = this.getWalletClient(chainId);
+    const chainConfig = getChainConfig(chainId, this.rpcUrls);
+    const hash = await walletClient.writeContract({
+      address: token as Address,
+      abi: WETH_DEPOSIT_ABI,
+      functionName: "deposit",
+      value: BigInt(amount),
+      chain: chainConfig.chain,
+      account: walletClient.account!,
+    });
+    const receipt = await chainConfig.publicClient.waitForTransactionReceipt({
+      hash,
+    });
+    if (receipt.status !== "success") {
+      throw new Error("ETH wrap failed");
+    }
+  }
+
+  private async waitForRelayCreditTx(params: {
+    orderId: string;
+    destinationChainId: SupportedChainId;
+    destinationToken: string;
+    recipientSafe: string;
+    initialCandidates: string[];
+  }): Promise<{ hash: string; amount: bigint }> {
+    const chainConfig = getChainConfig(params.destinationChainId, this.rpcUrls);
+    const receipts = new Map<string, RelayCreditReceipt>();
+    const maxAttempts = 120;
+    const intervalMs = 5_000;
+
+    const loadReceipt = async (hash: string): Promise<void> => {
+      const key = hash.toLowerCase();
+      if (receipts.has(key)) return;
+      try {
+        const receipt = await chainConfig.publicClient.getTransactionReceipt({
+          hash: hash as `0x${string}`,
+        });
+        receipts.set(key, {
+          status: receipt.status,
+          logs: receipt.logs.map((log) => ({
+            address: log.address,
+            topics: log.topics,
+            data: log.data,
+          })),
+        });
+      } catch {
+        // The fill may not be indexed yet.
+      }
+    };
+
+    const pick = async (
+      candidates: string[],
+    ): Promise<{ hash: string; amount: bigint } | null> => {
+      for (const hash of candidates) {
+        if (hash) await loadReceipt(hash);
+      }
+      const hash = selectRelayCreditTxHash({
+        candidates,
+        receipts,
+        token: params.destinationToken,
+        recipient: params.recipientSafe,
+      });
+      if (!hash) return null;
+      const receipt = receipts.get(hash.toLowerCase());
+      return {
+        hash,
+        amount: receipt
+          ? transferAmountTo(
+              receipt.logs,
+              params.destinationToken,
+              params.recipientSafe,
+            )
+          : 0n,
+      };
+    };
+
+    const immediate = await pick(params.initialCandidates);
+    if (immediate) return immediate;
+
+    for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+      const order = await this.getSwapDeposit(params.orderId);
+      if (order.status === "refunded" || order.status === "failed") {
+        throw new Error(`Relay funding ${order.status}`);
+      }
+      const match = await pick([
+        ...params.initialCandidates,
+        ...(order.destinationTxHashes ?? []),
+      ]);
+      if (match) return match;
+      await sleep(intervalMs);
+    }
+
+    throw new Error("Relay funding is still converting");
   }
 
   /**
@@ -2460,6 +4016,154 @@ export class ZyfaiSDK {
     };
   }
 
+  /**
+   * Build the rZFI claim as an unsigned transaction for your own signer.
+   *
+   * @remarks
+   * Same pattern as {@link ZyfaiSDK.buildDepositTransfer}: sign and send
+   * `{ to, data, value }` from `userAddress` on Base (chain 8453). It must be
+   * sent by `userAddress` itself; any other sender reverts. The sender pays the
+   * gas. Claims all unclaimed rZFI into the user's Safe.
+   *
+   * @group Rewards
+   *
+   * @param userAddress - Owner EOA, which must send the transaction
+   * @returns Safe address, claimable amount, and the transaction to send
+   *
+   * @throws If there is no rZFI to claim, the reward tree is updating (retry
+   * later), or `userAddress` cannot execute the Safe alone (not an owner, or threshold above 1)
+   */
+  async buildRzfiClaimTransaction(
+    userAddress: string,
+  ): Promise<RzfiClaimTransaction> {
+    if (!userAddress) {
+      throw new Error("A user address is required");
+    }
+    const owner = getAddress(userAddress);
+    const chainId = 8453 as SupportedChainId;
+    await this.hydrateSessionWallet();
+    const safe = await this.getSafeAddressFor(owner, chainId);
+    if (!safe) {
+      throw new Error("Smart wallet address is not available");
+    }
+    const { publicClient } = getChainConfig(chainId, this.rpcUrls);
+
+    const [owners, threshold] = await Promise.all([
+      publicClient.readContract({
+        address: safe,
+        abi: SAFE_ABI,
+        functionName: "getOwners",
+      }),
+      publicClient.readContract({
+        address: safe,
+        abi: SAFE_ABI,
+        functionName: "getThreshold",
+      }),
+    ]).catch(() => {
+      throw new Error(`Safe ${safe} is not deployed on Base`);
+    });
+    if (threshold !== 1n || !owners.some((o) => getAddress(o) === owner)) {
+      throw new Error(
+        `${owner} cannot execute Safe ${safe} alone (not an owner, or threshold above 1)`,
+      );
+    }
+
+    const [reward, [claimed], liveRoot] = await Promise.all([
+      fetchMerklRzfiReward(safe),
+      publicClient.readContract({
+        address: MERKL_DISTRIBUTOR_ADDRESS,
+        abi: MERKL_DISTRIBUTOR_ABI,
+        functionName: "claimed",
+        args: [safe, RZFI_TOKEN_ADDRESS],
+      }),
+      publicClient.readContract({
+        address: MERKL_DISTRIBUTOR_ADDRESS,
+        abi: MERKL_DISTRIBUTOR_ABI,
+        functionName: "getMerkleRoot",
+      }),
+    ]);
+    const claimable = reward ? reward.amount - claimed : 0n;
+    if (!reward || claimable <= 0n) {
+      throw new Error("No rZFI available to claim");
+    }
+    if (reward.root.toLowerCase() !== liveRoot.toLowerCase()) {
+      throw new Error(
+        "rZFI rewards are being updated on-chain. Retry in a few minutes.",
+      );
+    }
+
+    return {
+      safeAddress: safe,
+      chainId: 8453,
+      claimableAmount: claimable.toString(),
+      to: safe,
+      data: encodeRzfiClaimExecTransaction({
+        safe,
+        owner,
+        amount: reward.amount,
+        proofs: reward.proofs,
+      }),
+      value: "0",
+    };
+  }
+
+  /**
+   * Prepare a gas-sponsored rZFI claim into the user's Safe on Base.
+   *
+   * @remarks
+   * The SDK never signs. Sign `userOpHashToSign` with the owner EOA as a
+   * personal_sign of the raw 32-byte hash (viem:
+   * `signMessage({ message: { raw: userOpHashToSign } })`), then pass the
+   * signature to {@link ZyfaiSDK.submitRzfiClaim} within 5 minutes.
+   * Requires an authenticated user session.
+   *
+   * @group Rewards
+   *
+   * @param userAddress - Owner EOA
+   * @returns `status: "pending"` with the hash to sign and the amount
+   *
+   * @throws If there is no rZFI to claim, or the reward tree is updating (retry later)
+   */
+  async prepareRzfiClaim(userAddress: string): Promise<RzfiClaimResponse> {
+    this.assertRzfiClaimUser(userAddress);
+    await this.authenticateUser();
+    return this.httpClient.post<RzfiClaimResponse>(ENDPOINTS.RZFI_CLAIM, {});
+  }
+
+  /**
+   * Submit the owner-signed rZFI claim prepared by {@link ZyfaiSDK.prepareRzfiClaim}.
+   *
+   * @group Rewards
+   *
+   * @param userAddress - Owner EOA
+   * @param userOpSignature - Owner EOA signature over `userOpHashToSign`
+   * @returns `status: "claimed"` with the on-chain `txHash`
+   *
+   * @throws If the signature is not the owner's, the claim expired, or it reverted
+   */
+  async submitRzfiClaim(
+    userAddress: string,
+    userOpSignature: Hex,
+  ): Promise<RzfiClaimResponse> {
+    this.assertRzfiClaimUser(userAddress);
+    if (!userOpSignature?.startsWith("0x")) {
+      throw new Error("A 0x-prefixed userOpSignature is required");
+    }
+    await this.authenticateUser();
+    return this.httpClient.post<RzfiClaimResponse>(ENDPOINTS.RZFI_CLAIM, {
+      userOpSignature,
+    });
+  }
+
+  private assertRzfiClaimUser(userAddress: string): void {
+    if (!userAddress) {
+      throw new Error("A user address is required");
+    }
+    if (this.sessionEoa && getAddress(userAddress) !== this.sessionEoa) {
+      throw new Error("userAddress does not match authenticated session EOA");
+    }
+  }
+
   /** Apply the same per-asset minimum portfolio rule as sendDeposit. */
   private async enforceMinimumPortfolioBalance(
     chainId: SupportedChainId,
@@ -2550,7 +4254,9 @@ export class ZyfaiSDK {
 
     await this.authenticateUser();
     const usdcDetails = await this.getUserDetails("USDC");
-    if ((usdcDetails.chains?.length ?? 0) > 0) {
+    const usdcChainsConfigured = (usdcDetails.chains?.length ?? 0) > 0;
+    const usdcProtocolsConfigured = (usdcDetails.protocols?.length ?? 0) > 0;
+    if (usdcChainsConfigured && usdcProtocolsConfigured) {
       return { applied: false };
     }
     await this.updateUserProtocols(strategy, { strict: true });
@@ -2559,6 +4265,11 @@ export class ZyfaiSDK {
     if ((usdcAfterSetup.chains?.length ?? 0) === 0) {
       throw new Error(
         "First-deposit setup did not persist USDC chain configuration.",
+      );
+    }
+    if ((usdcAfterSetup.protocols?.length ?? 0) === 0) {
+      throw new Error(
+        "First-deposit setup did not persist USDC protocol configuration.",
       );
     }
 
@@ -2584,7 +4295,9 @@ export class ZyfaiSDK {
 
     await this.authenticateUser();
     const details = await this.getUserDetails(asset);
-    if (details.chains?.includes(chainId)) {
+    const chainConfigured = details.chains?.includes(chainId) ?? false;
+    const protocolsConfigured = (details.protocols?.length ?? 0) > 0;
+    if (chainConfigured && protocolsConfigured) {
       return { applied: false };
     }
 
@@ -2604,8 +4317,24 @@ export class ZyfaiSDK {
         `First-deposit setup did not persist ${asset} chain ${chainId} configuration.`,
       );
     }
+    if ((afterSetup.protocols?.length ?? 0) === 0) {
+      throw new Error(
+        `First-deposit setup did not persist ${asset} protocol configuration.`,
+      );
+    }
 
     return { applied: true };
+  }
+
+  /**
+   * Persist the deposit asset on one chain before a signing page runs the transfer or swap.
+   * Does not build calldata and does not check the portfolio minimum.
+   */
+  async ensureDepositAssetOnChain(params: {
+    asset: SupportedAsset;
+    chainId: SupportedChainId;
+  }): Promise<{ applied: boolean }> {
+    return this.ensureDepositProfileForPrepare(params);
   }
 
   /**
@@ -2682,7 +4411,7 @@ export class ZyfaiSDK {
       throw new Error(
         `On-chain deposit succeeded (tx=${txHash}) but backend registration failed: ` +
           `${(logError as Error).message}. ` +
-          `Call connectAccount() then logDeposit(${chainId}, "${txHash}", "${amount}") to retry.`,
+          `Call connectAccount() then logDeposit(${chainId}, "${txHash}", "${amount}", "${tokenAddress}") to retry.`,
       );
     }
 
@@ -3143,6 +4872,7 @@ export class ZyfaiSDK {
 
       // Ensure SIWE auth token is present
       await this.authenticateUser();
+      this.assertConnectedUser(userAddress);
 
       await this.assertAsyncRedemptionSlotFree(
         userAddress,
@@ -3544,6 +5274,68 @@ export class ZyfaiSDK {
   // ============================================================================
 
   /**
+   * Get Zyfai's Merkl incentive campaigns on Base with their current APR.
+   *
+   * @group Analytics and opportunities
+   *
+   * @remarks Data API. Partner API key only; SIWE not required.
+   *
+   * @returns One entry per campaign slot (rZFI, new TVL, season campaign)
+   *
+   * @example
+   * ```typescript
+   * const campaigns = await sdk.getBaseMerklCampaigns();
+   * for (const c of campaigns.filter((c) => c.isActive)) {
+   *   console.log(c.name, `${(c.apr * 100).toFixed(2)}%`);
+   * }
+   * ```
+   */
+  async getBaseMerklCampaigns(): Promise<MerklCampaign[]> {
+    const ids: BaseMerklCampaignId[] = ["base/rzfi", "base-new-tvl", "base"];
+    try {
+      const now = Date.now();
+      return await Promise.all(
+        ids.map(async (id) => {
+          const { campaign, currentStats } = await this.httpClient.dataGet<{
+            campaign: {
+              name: string;
+              startDate: string;
+              endDate: string;
+              totalRewards: number;
+              rewardToken: Address;
+              dailyRewardAmount: number;
+            };
+            currentStats: {
+              totalTVL: number;
+              currentAPR: string;
+              activeWallets: number;
+            };
+          }>(DATA_ENDPOINTS.MERKL_CAMPAIGN_INFO(id));
+          return {
+            id,
+            name: campaign.name,
+            apr: Number(currentStats.currentAPR),
+            tvlUsd: currentStats.totalTVL,
+            activeWallets: currentStats.activeWallets,
+            rewardToken: campaign.rewardToken,
+            totalRewards: campaign.totalRewards,
+            dailyRewardAmount: campaign.dailyRewardAmount,
+            startDate: campaign.startDate,
+            endDate: campaign.endDate,
+            isActive:
+              now >= Date.parse(campaign.startDate) &&
+              now < Date.parse(campaign.endDate),
+          };
+        }),
+      );
+    } catch (error) {
+      throw new Error(
+        `Failed to get Base Merkl campaigns: ${(error as Error).message}`,
+      );
+    }
+  }
+
+  /**
    * Get total value locked (TVL) across all Zyfai accounts.
    *
    * @group Analytics and opportunities
@@ -3603,15 +5395,11 @@ export class ZyfaiSDK {
     tokenSymbol?: string,
   ): Promise<APYPerStrategyResponse> {
     try {
-      const internalStrategy = toInternalStrategy(strategy);
-      const internalStrategyShort =
-        internalStrategy === "safe_strategy" ? "safe" : "degen";
-
       const response = await this.httpClient.dataGet<any>(
         DATA_ENDPOINTS.APY_PER_STRATEGY({
           isCrossChain: crossChain,
           days,
-          strategy: internalStrategyShort,
+          strategy: toDataStrategy(strategy),
           chainId,
           tokenSymbol,
         }),
@@ -3641,16 +5429,19 @@ export class ZyfaiSDK {
    *
    * @remarks Data API. Partner API key only.
    *
-   * @returns Total volume in USD
+   * @param assetType - `"usdc"` (default), `"eth"`, `"eurc"`, or `"usdt"`
+   * @returns Cumulative deposit volume, summed in the asset's own units
+   * (dollars for `usdc` and `usdt`)
    *
    * @example
    * ```typescript
    * const volume = await sdk.getVolume();
+   * const usdtVolume = await sdk.getVolume("usdt");
    * console.log("Total Volume:", volume.volumeInUSD);
    * ```
    */
   async getVolume(
-    assetType: "usdc" | "eth" | "eurc" = "usdc",
+    assetType: VolumeAssetType = "usdc",
   ): Promise<VolumeResponse> {
     try {
       const response = await this.httpClient.get<any>(
@@ -3841,7 +5632,9 @@ export class ZyfaiSDK {
       offset?: number;
       fromDate?: string;
       toDate?: string;
-      assetType?: "usdc" | "eth" | "eurc";
+      assetType?: HistoryAssetType;
+      /** Mark async rebalance request, claim, and redeploy rows as rebalance. */
+      rebalanceLegs?: boolean;
     },
   ): Promise<HistoryResponse> {
     try {
@@ -3861,6 +5654,7 @@ export class ZyfaiSDK {
       if (options?.offset) endpoint += `&offset=${options.offset}`;
       if (options?.fromDate) endpoint += `&fromDate=${options.fromDate}`;
       if (options?.toDate) endpoint += `&toDate=${options.toDate}`;
+      if (options?.rebalanceLegs) endpoint += `&rebalanceLegs=true`;
 
       const response = await this.httpClient.get<any>(endpoint);
 
@@ -4073,6 +5867,8 @@ export class ZyfaiSDK {
   /**
    * Get conservative (low-risk) yield opportunities.
    *
+   * Omitting `status` requests live pools only. Pass `"not_live"` for retired pools.
+   *
    * @group Analytics and opportunities
    *
    * @remarks Data API. Partner API key only.
@@ -4127,19 +5923,21 @@ export class ZyfaiSDK {
   }
 
   /**
-   * Get aggressive (high-risk, high-reward) yield opportunities
+   * Get balanced (high-risk, high-reward) yield opportunities.
+   *
+   * Omitting `status` requests live pools only. Pass `"not_live"` for retired pools.
    *
    * @param chainId - Optional chain ID filter
    * @param asset - Optional asset filter (e.g. "USDC", "WETH", "WBTC")
-   * @returns List of aggressive opportunities
+   * @returns List of balanced opportunities
    *
    * @example
    * ```typescript
-   * const opportunities = await sdk.getAggressiveOpportunities(8453, "WETH");
+   * const opportunities = await sdk.getBalancedOpportunities(8453, "WETH");
    * opportunities.data.forEach(o => console.log(o.protocolName, o.apy));
    * ```
    */
-  async getAggressiveOpportunities(
+  async getBalancedOpportunities(
     chainId?: number,
     asset?: string,
     status?: "live" | "not_live",
@@ -4154,7 +5952,7 @@ export class ZyfaiSDK {
       return {
         success: true,
         chainId,
-        strategyType: "aggressive",
+        strategyType: "balanced",
         data: Array.isArray(data)
           ? data.map((o: any) => ({
               id: o.id,
@@ -4166,36 +5964,56 @@ export class ZyfaiSDK {
               tvl: o.tvl || o.zyfiTvl,
               asset: o.asset || o.underlying_token,
               risk: o.risk,
-              strategyType: "aggressive",
+              strategyType: "balanced",
               status: o.status,
             }))
           : [],
       };
     } catch (error) {
       throw new Error(
-        `Failed to get aggressive opportunities: ${(error as Error).message}`,
+        `Failed to get balanced opportunities: ${(error as Error).message}`,
       );
     }
   }
 
   /**
-   * Get yieldmaxxing opportunities — pools reachable only with the
-   * `"yieldmaxxing"` strategy, including protocols whose withdrawals are
+   * @deprecated Use {@link getBalancedOpportunities} instead. Retains the
+   *   pre-rename `getAggressiveOpportunities` entry point; same HTTP request as
+   *   balanced, with legacy `strategyType: "aggressive"` on the response and rows.
+   */
+  async getAggressiveOpportunities(
+    chainId?: number,
+    asset?: string,
+    status?: "live" | "not_live",
+  ): Promise<OpportunitiesResponse> {
+    const result = await this.getBalancedOpportunities(chainId, asset, status);
+    return {
+      ...result,
+      strategyType: "aggressive",
+      data: result.data.map((o) => ({ ...o, strategyType: "aggressive" })),
+    };
+  }
+
+  /**
+   * Get advanced yield opportunities — pools reachable only with the
+   * `"advanced"` strategy, including protocols whose withdrawals are
    * asynchronous (Ipor, Superform). Exiting these pools takes about a day
    * on Ipor and three on Superform; track the redemption through
    * `getPortfolio().portfolio.pendingAsyncWithdrawals`.
    *
+   * Omitting `status` requests live pools only. Pass `"not_live"` for retired pools.
+   *
    * @param chainId - Optional chain ID filter
    * @param asset - Optional asset filter (e.g. "USDC", "WETH")
-   * @returns List of yieldmaxxing opportunities
+   * @returns List of advanced opportunities
    *
    * @example
    * ```typescript
-   * const opportunities = await sdk.getAsyncOpportunities(8453);
+   * const opportunities = await sdk.getAdvancedOpportunities(8453);
    * opportunities.data.forEach(o => console.log(o.protocolName, o.apy));
    * ```
    */
-  async getAsyncOpportunities(
+  async getAdvancedOpportunities(
     chainId?: number,
     asset?: string,
     status?: "live" | "not_live",
@@ -4210,7 +6028,7 @@ export class ZyfaiSDK {
       return {
         success: true,
         chainId,
-        strategyType: "yieldmaxxing",
+        strategyType: "advanced",
         data: Array.isArray(data)
           ? data.map((o: any) => ({
               id: o.id,
@@ -4222,16 +6040,34 @@ export class ZyfaiSDK {
               tvl: o.tvl || o.zyfiTvl,
               asset: o.asset || o.underlying_token,
               risk: o.risk,
-              strategyType: "yieldmaxxing",
+              strategyType: "advanced",
               status: o.status,
             }))
           : [],
       };
     } catch (error) {
       throw new Error(
-        `Failed to get yieldmaxxing opportunities: ${(error as Error).message}`,
+        `Failed to get advanced opportunities: ${(error as Error).message}`,
       );
     }
+  }
+
+  /**
+   * @deprecated Use {@link getAdvancedOpportunities} instead. Retains the
+   *   pre-rename `getAsyncOpportunities` entry point; same HTTP request as
+   *   advanced, with legacy `strategyType: "yieldmaxxing"` on the response and rows.
+   */
+  async getAsyncOpportunities(
+    chainId?: number,
+    asset?: string,
+    status?: "live" | "not_live",
+  ): Promise<OpportunitiesResponse> {
+    const result = await this.getAdvancedOpportunities(chainId, asset, status);
+    return {
+      ...result,
+      strategyType: "yieldmaxxing",
+      data: result.data.map((o) => ({ ...o, strategyType: "yieldmaxxing" })),
+    };
   }
 
   /**
@@ -4922,6 +6758,7 @@ export class ZyfaiSDK {
    *
    * @param protocolId - The protocol UUID
    * @param strategy - Optional {@link Strategy} filter
+   * @param options - `liveOnly` omits not-live pools. `includeStatus` adds each pool's status. Both default off.
    * @returns List of available pool names
    *
    * @example
@@ -4940,6 +6777,7 @@ export class ZyfaiSDK {
   async getAvailablePools(
     protocolId: string,
     strategy?: Strategy,
+    options?: GetAvailablePoolsOptions,
   ): Promise<GetPoolsResponse> {
     try {
       // Map public strategy to internal if provided
@@ -4954,7 +6792,11 @@ export class ZyfaiSDK {
       }
 
       const response = await this.httpClient.get<GetPoolsResponse>(
-        ENDPOINTS.CUSTOMIZATION_POOLS(protocolId, internalStrategy),
+        ENDPOINTS.CUSTOMIZATION_POOLS(
+          protocolId,
+          internalStrategy,
+          options,
+        ),
       );
 
       return response;

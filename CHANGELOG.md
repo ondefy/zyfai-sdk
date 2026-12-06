@@ -1,5 +1,191 @@
 # @zyfai/sdk
 
+## 1.10.2
+
+### Patch Changes
+
+- [#125](https://github.com/ondefy/zyfai-sdk/pull/125) [`a5f38d5`](https://github.com/ondefy/zyfai-sdk/commit/a5f38d59c7ae8e6e1ca2362ef6ff08ea0625e6b2) Thanks [@joepegler](https://github.com/joepegler)! - Waive the Ethereum mainnet minimum portfolio balance for Owney's nested Safe integration test treasury (parent `0x7EE3f9fEc0308F83f0f4319ea1515e80ABc3F05c`, child `0x29Ed9c1D69406dDB0f6D65084A9167FeDc471839`).
+
+## 1.10.1
+
+### Patch Changes
+
+- [#123](https://github.com/ondefy/zyfai-sdk/pull/123) [`8505682`](https://github.com/ondefy/zyfai-sdk/commit/8505682a7f6c6465c346d59bf4a5b24fa77b2486) Thanks [@joepegler](https://github.com/joepegler)! - Nested Safe `deploySafe` always registers the agent session after deploy. `getNestedSafeOnboardingStatus` no longer returns a `register` suggested step.
+
+## 1.10.0
+
+### Minor Changes
+
+- [#120](https://github.com/ondefy/zyfai-sdk/pull/120) [`c8e253b`](https://github.com/ondefy/zyfai-sdk/commit/c8e253ba12287d10898cdfb98a34565f16fa3d9f) Thanks [@joepegler](https://github.com/joepegler)! - Expose a serializable nested deposit proposal reference and exact resume method; never match a prior deposit by amount.
+
+- [#122](https://github.com/ondefy/zyfai-sdk/pull/122) [`2581a8b`](https://github.com/ondefy/zyfai-sdk/commit/2581a8beb387432c005cb2a60aaceea5f9512dd9) Thanks [@joepegler](https://github.com/joepegler)! - Add `getNestedSafeOnboardingStatus` and nested onboarding helpers for parent Safe deploy, session, and portfolio state. Session readiness uses per-chain safe-deploy state, not only the account-level session flag.
+
+### Patch Changes
+
+- [#119](https://github.com/ondefy/zyfai-sdk/pull/119) [`2693a76`](https://github.com/ondefy/zyfai-sdk/commit/2693a76a772332d0158a0a4e0075e04aded94e35) Thanks [@joepegler](https://github.com/joepegler)! - Refresh signing clients when the connector or chain changes and reject mismatched authenticated write addresses.
+
+- [#118](https://github.com/ondefy/zyfai-sdk/pull/118) [`520a740`](https://github.com/ondefy/zyfai-sdk/commit/520a740955f0f9b8bc0c7415a3ee59940fa4e227) Thanks [@joepegler](https://github.com/joepegler)! - Check nested session permissions and register the requested chain independently of the login session flag.
+
+- [#117](https://github.com/ondefy/zyfai-sdk/pull/117) [`a44e3f9`](https://github.com/ondefy/zyfai-sdk/commit/a44e3f9f28077ba3b78154aa78e9aa25a4d43b1e) Thanks [@joepegler](https://github.com/joepegler)! - Resolve the backend-assigned child after onboarding an unregistered parent Safe on its first direct deposit.
+
+## 1.9.2
+
+### Patch Changes
+
+- [#115](https://github.com/ondefy/zyfai-sdk/pull/115) [`95a33ca`](https://github.com/ondefy/zyfai-sdk/commit/95a33ca1e1930e582bddda1efb3755e752751262) Thanks [@PaulDeFi](https://github.com/PaulDeFi)! - Wait up to 180 seconds for the typed-data Safe deploy, which the execution API answers only after the intent executes on-chain.
+
+## 1.9.1
+
+### Patch Changes
+
+- [#113](https://github.com/ondefy/zyfai-sdk/pull/113) [`31f017b`](https://github.com/ondefy/zyfai-sdk/commit/31f017b49eba77b51500ceae78b75e76b0315f59) Thanks [@joepegler](https://github.com/joepegler)! - Treat a viem WalletClient as a wallet client in connectAccount, instead of calling eth_requestAccounts on its request method.
+
+## 1.9.0
+
+### Minor Changes
+
+- [#113](https://github.com/ondefy/zyfai-sdk/pull/113) [`021f53c`](https://github.com/ondefy/zyfai-sdk/commit/021f53cfe5cd4e4fd00b315d6219fd99a469f159) Thanks [@joepegler](https://github.com/joepegler)! - Sign nested Safe deploy as EIP-712 typed data from the execution API, and register the intent session with chain id only. `createSafeOwnerProvider` is no longer a public export; the private-key threshold-1 fixture stays in the integration tests.
+
+## 1.8.3
+
+### Patch Changes
+
+- [#111](https://github.com/ondefy/zyfai-sdk/pull/111) [`fed86f2`](https://github.com/ondefy/zyfai-sdk/commit/fed86f28ea4fa20b573a9bd33e6df6a7fe845dea) Thanks [@joepegler](https://github.com/joepegler)! - Nested deposits on an already deployed child Safe sign a pending enable without rewriting protocol selections.
+
+## 1.8.2
+
+### Patch Changes
+
+- [#109](https://github.com/ondefy/zyfai-sdk/pull/109) [`af94fbe`](https://github.com/ondefy/zyfai-sdk/commit/af94fbecc9e814e19244d39a92adb2f349123eeb) Thanks [@joepegler](https://github.com/joepegler)! - A later deposit from a Safe whose child is already deployed signs any remaining v1 enable userOp. Login can report an active session before that permission is on, and skipping the enable leaves withdrawal reverting with AA23.
+
+## 1.8.1
+
+### Patch Changes
+
+- [#107](https://github.com/ondefy/zyfai-sdk/pull/107) [`d8c52cf`](https://github.com/ondefy/zyfai-sdk/commit/d8c52cf62d7bf98bf01b421a10769a50e0022d0a) Thanks [@PaulDeFi](https://github.com/PaulDeFi)! - Fix the nested Safe owner signature chain so a Safe-owned wallet can deploy and enable its agent session.
+
+  Three signatures were built for the wrong verifier. The deploy userOp sent a bare ECDSA where the
+  OwnableValidator holds the parent Safe as owner, which only accepts the Safe `v == 0` contract
+  signature, so the userOp failed with `AA24`. The session signature was routed to the session's own
+  validator instead of the OwnableValidator installed on the child Safe. And it signed the bare
+  EIP-712 digest, while OwnableValidator checks that digest through `toEthSignedMessageHash`, so
+  `session-keys/add` rejected it as an invalid signature.
+
+  Do not wrap an EIP-7702 delegated EOA as a Safe contract signature. `eth_getCode` is set for those
+  accounts, and they still sign as an EOA.
+
+## 1.8.0
+
+### Minor Changes
+
+- Add createSafeOwnerProvider so a threshold-1 Safe can connect from one owner key.
+
+## 1.7.0
+
+### Minor Changes
+
+- [#104](https://github.com/ondefy/zyfai-sdk/pull/104) [`cd0b7c4`](https://github.com/ondefy/zyfai-sdk/commit/cd0b7c49ed56cd532e9828c906a5cd4e55f4da06) Thanks [@joepegler](https://github.com/joepegler)! - Add nested Safe owner onboarding: EIP-712 session signatures, child Safe deploy via `safe-deploy`, Safe Transaction Service deposit polling, and chain guard when the parent Safe has no code on the target chain.
+
+## 1.6.0
+
+### Minor Changes
+
+- [#101](https://github.com/ondefy/zyfai-sdk/pull/101) [`ff540ab`](https://github.com/ondefy/zyfai-sdk/commit/ff540ab6661df1dd9bec6293aba7d03e4571e321) Thanks [@joepegler](https://github.com/joepegler)! - Add an offline helper to recompute Smart Sessions v1 enable hashes.
+
+- [#101](https://github.com/ondefy/zyfai-sdk/pull/101) [`ff540ab`](https://github.com/ondefy/zyfai-sdk/commit/ff540ab6661df1dd9bec6293aba7d03e4571e321) Thanks [@joepegler](https://github.com/joepegler)! - Add offline helpers to recompute an ERC-4337 v0.7 user operation hash and decode its account, module and session calls, so owners can check what they sign.
+
+## 1.4.0
+
+### Minor Changes
+
+- [#98](https://github.com/ondefy/zyfai-sdk/pull/98) [`40b9b74`](https://github.com/ondefy/zyfai-sdk/commit/40b9b74605896e95a4ad5534abd0e99ebc9f21b8) Thanks [@joepegler](https://github.com/joepegler)! - Add optional getAvailablePools liveOnly and includeStatus flags, and getHistory rebalanceLegs. Defaults are unchanged.
+
+## 1.3.2
+
+### Patch Changes
+
+- [#96](https://github.com/ondefy/zyfai-sdk/pull/96) [`079d400`](https://github.com/ondefy/zyfai-sdk/commit/079d400854a202ed421eecc49158f746d7cdbb8c) Thanks [@joepegler](https://github.com/joepegler)! - Allow USDT deposits on Arbitrum. The token address is the Arbitrum USDT contract used by the live Aave V3 reserve.
+
+## 1.3.1
+
+### Patch Changes
+
+- [#97](https://github.com/ondefy/zyfai-sdk/pull/97) [`da9ddd8`](https://github.com/ondefy/zyfai-sdk/commit/da9ddd8d1982b37646945ba6062190953a48b42d) Thanks [@joepegler](https://github.com/joepegler)! - getAPYPerStrategy sends yieldmaxxing to the data API as async
+
+## 1.3.0
+
+### Minor Changes
+
+- [#95](https://github.com/ondefy/zyfai-sdk/pull/95) [`cea2970`](https://github.com/ondefy/zyfai-sdk/commit/cea297098e7f50559d04a0fb08d4c7d958077ba4) Thanks [@ihebabidi24](https://github.com/ihebabidi24)! - Add WBTC as a managed deposit asset on Ethereum Mainnet and Arbitrum (8 decimals). Like WETH, its minimum portfolio balance is quoted in USD ($10,000 on Mainnet, $10 on Arbitrum) and converted from the live Data API `wbtc` price at deposit time. WBTC joins the first-deposit protocol setup, `pauseAgent`/`resumeAgent`, and `setStrategyWithProtocols` through `getManagedAssets()`. cbBTC on Base is a separate asset and is not aliased to WBTC.
+
+  `getVolume` now accepts `"usdt"`, and `getHistory`'s `assetType` filter accepts every supported asset (`usdt`, `pyusd`, `nvdac`, `wbtc` in addition to `usdc`, `eth`, `eurc`). New exported types: `VolumeAssetType`, `HistoryAssetType`.
+
+## 1.2.0
+
+### Patch Changes
+
+- [#91](https://github.com/ondefy/zyfai-sdk/pull/91) [`a7dadb3`](https://github.com/ondefy/zyfai-sdk/commit/a7dadb3c49ca7ddd1a74d3968f71075884eed656) Thanks [@joepegler](https://github.com/joepegler)! - Turn on auto-selection of later vaults when a strategy is chosen, including conservative, and on a first deposit that has no profile yet.
+
+- [#86](https://github.com/ondefy/zyfai-sdk/pull/86) [`262732b`](https://github.com/ondefy/zyfai-sdk/commit/262732bfb348bd9001c7525232430cb8dcdfbbba) Thanks [@joepegler](https://github.com/joepegler)! - Opportunity reads request live pools unless the caller passes `not_live`.
+
+## 1.1.0
+
+### Minor Changes
+
+- [#88](https://github.com/ondefy/zyfai-sdk/pull/88) [`c700e5a`](https://github.com/ondefy/zyfai-sdk/commit/c700e5a1a8b48a0db5d735c39938785274b9ae97) Thanks [@joepegler](https://github.com/joepegler)! - Use a sponsored ERC-2612 permit for eligible direct first deposits. Add a status method to recover a first-deposit intent after an interrupted submission.
+
+- [#87](https://github.com/ondefy/zyfai-sdk/pull/87) [`8c5f7d7`](https://github.com/ondefy/zyfai-sdk/commit/8c5f7d793f148eb6e5edfbadbdf15bde6e5e6dc5) Thanks [@joepegler](https://github.com/joepegler)! - Add `getBalancedOpportunities` and `getAdvancedOpportunities` as the preferred opportunity readers for the balanced and advanced strategy tiers (`conservative` | `balanced` | `advanced`). `getAggressiveOpportunities` and `getAsyncOpportunities` remain as deprecated aliases with identical HTTP behaviour and legacy `strategyType` labels (`aggressive`, `yieldmaxxing`).
+
+### Patch Changes
+
+- [#88](https://github.com/ondefy/zyfai-sdk/pull/88) [`c700e5a`](https://github.com/ondefy/zyfai-sdk/commit/c700e5a1a8b48a0db5d735c39938785274b9ae97) Thanks [@joepegler](https://github.com/joepegler)! - Fall back to ERC-20 transfer on any 404 from the first-permit-deposit availability endpoint, not only when the error message matches a legacy Express shape.
+
+## 1.0.0
+
+### Major Changes
+
+- [`a3a65e5`](https://github.com/ondefy/zyfai-sdk/commit/a3a65e5be26ee50cc5de6061c9182a84f8c65538) Thanks [@joepegler](https://github.com/joepegler)! - Public strategy tokens are `conservative`, `balanced`, and `advanced`. `aggressive` and `yieldmaxxing` are no longer accepted.
+
+## 0.13.0
+
+### Minor Changes
+
+- [#84](https://github.com/ondefy/zyfai-sdk/pull/84) [`547e53a`](https://github.com/ondefy/zyfai-sdk/commit/547e53a144145bd8db0464e8a325a9d2dc515db7) Thanks [@ihebabidi24](https://github.com/ihebabidi24)! - Add `buildRzfiClaimTransaction`: the rZFI claim as unsigned `{ to, data, value }` for the owner EOA to sign and send.
+
+## 0.12.0
+
+### Minor Changes
+
+- [#83](https://github.com/ondefy/zyfai-sdk/pull/83) [`3d69227`](https://github.com/ondefy/zyfai-sdk/commit/3d6922735ed733fdf148a6fd6c6db33820ea3f47) Thanks [@ihebabidi24](https://github.com/ihebabidi24)! - Add `getBaseMerklCampaigns()`: current APR, TVL and dates for Zyfai's Merkl incentive campaigns on Base.
+
+- [#83](https://github.com/ondefy/zyfai-sdk/pull/83) [`3d69227`](https://github.com/ondefy/zyfai-sdk/commit/3d6922735ed733fdf148a6fd6c6db33820ea3f47) Thanks [@ihebabidi24](https://github.com/ihebabidi24)! - Add `prepareRzfiClaim` / `submitRzfiClaim`: a gas-sponsored rZFI claim where the integrator signs the userOp hash in its own pipeline (the SDK never signs).
+
+## 0.11.2
+
+### Patch Changes
+
+- [#79](https://github.com/ondefy/zyfai-sdk/pull/79) [`9b5fb4d`](https://github.com/ondefy/zyfai-sdk/commit/9b5fb4d29d3a913444de64698869ac9d2fe30fae) Thanks [@joepegler](https://github.com/joepegler)! - Fix agent-channel `setStrategyWithProtocols` so strategy changes on assets that already include the target chain persist via `PATCH /users/me` instead of a silent `agent-deposit-setup` no-op. Treat `applied: false` from deposit-setup as an error.
+
+- [#79](https://github.com/ondefy/zyfai-sdk/pull/79) [`9b5fb4d`](https://github.com/ondefy/zyfai-sdk/commit/9b5fb4d29d3a913444de64698869ac9d2fe30fae) Thanks [@joepegler](https://github.com/joepegler)! - Run `ensureFirstDepositSetup` and `prepareDeposit` profile setup when an asset has chains configured but `protocols` is empty, so deposits can allocate instead of skipping setup.
+
+## 0.11.1
+
+### Patch Changes
+
+- [#81](https://github.com/ondefy/zyfai-sdk/pull/81) [`b4caaac`](https://github.com/ondefy/zyfai-sdk/commit/b4caaaca12446e7c222f4495b48c9d8b3646b359) Thanks [@joepegler](https://github.com/joepegler)! - Accept optional slippageBps on swap deposits. The default stays 200 basis points, with a maximum of 500, and the value is fixed when the funding order is created.
+
+## 0.11.0
+
+### Minor Changes
+
+- [#81](https://github.com/ondefy/zyfai-sdk/pull/81) [`3174262`](https://github.com/ondefy/zyfai-sdk/commit/3174262be97868161fc9251dc490755a9a7e7a3a) Thanks [@joepegler](https://github.com/joepegler)! - Add sendDirectDeposit and sendSwapDeposit. sendDeposit still transfers a collateral the wallet already holds, and swaps any other spend token into that collateral through Relay.
+
+### Patch Changes
+
+- [#81](https://github.com/ondefy/zyfai-sdk/pull/81) [`3174262`](https://github.com/ondefy/zyfai-sdk/commit/3174262be97868161fc9251dc490755a9a7e7a3a) Thanks [@joepegler](https://github.com/joepegler)! - sendSwapDeposit rejects a reused orderId when the caller origin or destination does not match the stored funding order.
+
+- [#81](https://github.com/ondefy/zyfai-sdk/pull/81) [`3174262`](https://github.com/ondefy/zyfai-sdk/commit/3174262be97868161fc9251dc490755a9a7e7a3a) Thanks [@joepegler](https://github.com/joepegler)! - Use the refreshed Relay quote's destination minimum for the portfolio floor when a funding order has no stored minimum.
+
 ## 0.10.0
 
 ### Minor Changes

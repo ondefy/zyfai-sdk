@@ -32,6 +32,24 @@ export function toInternalStrategy(
   }
 }
 
+/** Short form the data API expects on rebalance-info (`safe`, `degen`, `async`). */
+export function toDataStrategy(
+  publicStrategy: PublicStrategy
+): "safe" | "degen" | "async" {
+  switch (publicStrategy) {
+    case "conservative":
+      return "safe";
+    case "aggressive":
+      return "degen";
+    case "yieldmaxxing":
+      return "async";
+    default:
+      throw new Error(
+        `Invalid public strategy: ${publicStrategy}. Must be ${PUBLIC_STRATEGIES}.`
+      );
+  }
+}
+
 export function toPublicStrategy(
   internalStrategy: InternalStrategy | "safe" | "degen" | "async"
 ): PublicStrategy {
@@ -74,6 +92,22 @@ export function isValidPublicStrategy(
     strategy === "aggressive" ||
     strategy === "yieldmaxxing"
   );
+}
+
+/**
+ * Conservative, aggressive, and yieldmaxxing include vaults added after the
+ * selection. An explicit strategy always opts in. A first profile with no
+ * chains and no protocols uses the conservative default and opts in too.
+ * Recomputing or resuming an account that already has a profile leaves the
+ * stored flag alone.
+ */
+export function shouldDefaultAutoSelectNewVaults(input: {
+  requestedStrategy: PublicStrategy | undefined;
+  hasChains: boolean;
+  hasProtocols: boolean;
+}): boolean {
+  if (input.requestedStrategy !== undefined) return true;
+  return !input.hasChains && !input.hasProtocols;
 }
 
 export function convertStrategyToPublic<T extends { strategy?: string }>(
@@ -131,7 +165,8 @@ export type InternalAssetType =
   | "eurc"
   | "usdt"
   | "pyusd"
-  | "nvdac";
+  | "nvdac"
+  | "wbtc";
 
 export function convertAssetInternally(
   asset: SupportedAsset,
@@ -143,7 +178,8 @@ export function convertAssetInternally(
     assetType === "eurc" ||
     assetType === "usdt" ||
     assetType === "pyusd" ||
-    assetType === "nvdac"
+    assetType === "nvdac" ||
+    assetType === "wbtc"
   ) {
     return assetType;
   }

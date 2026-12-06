@@ -32,9 +32,17 @@ import {
 import type { SupportedChainId } from "../config/chains";
 import { ENDPOINTS } from "../config/endpoints";
 import { OWNABLE_VALIDATOR_ABI } from "../config/abis";
-import { OWNABLE_VALIDATOR } from "../config/modules";
+import {
+  OWNABLE_VALIDATOR,
+  OWNABLE_VALIDATOR_DEPLOYMENTS,
+} from "../config/modules";
 import type { InternalStrategy } from "./strategy";
-
+import {
+  buildMultiChainSessionTypedData,
+  buildSafeSignatureBytes,
+  signMultiChainSessionTypedData,
+  wrapNestedSafeOwnerSignature,
+} from "./safe-signature";
 export interface SafeAccountReadConfig {
   safeOwnerAddress: Address;
   chain: Chain;
@@ -43,6 +51,8 @@ export interface SafeAccountReadConfig {
 
 export interface SafeAccountWriteConfig extends SafeAccountReadConfig {
   owner: WalletClient;
+  /** Deployed child Zyfai Safe from the execution API (required for nested owners). */
+  childSafeAddress?: Address;
 }
 
 export interface SafeDeploymentResult {
@@ -186,6 +196,22 @@ export const isOwnableValidatorOwner = async (
 };
 
 /**
+ * EIP-7702 delegation designator (`0xef0100` plus the delegated address).
+ * `eth_getCode` is non-empty, but the account is still an EOA.
+ */
+export const isEip7702Delegation = (
+  code: string | undefined | null,
+): boolean => !!code && code.toLowerCase().startsWith("0xef0100");
+
+/**
+ * True when the address has contract code that is not an EIP-7702 delegation.
+ * Used to decide a Safe contract-signature envelope. A delegated EOA stays raw.
+ */
+export const hasPersistentContractCode = (
+  code: string | undefined | null,
+): boolean => !!code && code !== "0x" && !isEip7702Delegation(code);
+
+/**
  * Gets the account type (EOA or Safe)
  */
 export const getAccountType = async (
@@ -195,15 +221,7 @@ export const getAccountType = async (
   try {
     const code = await publicClient.getCode({ address });
 
-    // If no code, it's an EOA, pass 7702 as well
-    if (!code || code === '0x' || code.length === 2) {
-      return "EOA";
-    }
-
-
-    // Check for EIP-7702 delegated EOA (bytecode starts with 0xef01)
-    // These are EOAs with code delegation, still controlled by private key
-    if (code.startsWith("0xef01")) {
+    if (!code || code === "0x" || code.length === 2 || isEip7702Delegation(code)) {
       return "EOA";
     }
 
@@ -244,11 +262,106 @@ export interface DeploySafeAccountConfig extends SafeAccountWriteConfig {
   strategy?: InternalStrategy;
 }
 
+type SafeDeployTypedData = {
+  domain: Record<string, unknown>;
+  types: Record<string, unknown>;
+  primaryType: string;
+  message: Record<string, unknown>;
+};
+
+export type SafeDeployPrepareResponse = {
+  success: boolean;
+  userOpHashToSign?: Hex;
+  safeAddress?: Address;
+  status: string;
+  signingMode?: string;
+  typedData?: SafeDeployTypedData;
+};
+
+/** True when safe-deploy reports on-chain permissions are ready (no owner signature pending). */
+export function isSafeDeployPermissionsReady(
+  prepare: SafeDeployPrepareResponse,
+): boolean {
+  return (
+    prepare.success &&
+    !prepare.userOpHashToSign &&
+    prepare.signingMode !== "typed-data"
+  );
+}
+
+export async function postSafeDeployPrepare(
+  httpClient: DeploySafeAccountConfig["httpClient"],
+  chainId: SupportedChainId,
+  strategyBody: Record<string, unknown> = {},
+): Promise<SafeDeployPrepareResponse> {
+  return (await httpClient.post(
+    `${ENDPOINTS.SAFE_DEPLOY}?chainId=${chainId}`,
+    strategyBody,
+  )) as SafeDeployPrepareResponse;
+}
+
+const signNestedSafeDeployTypedData = async (
+  owner: WalletClient,
+  parentSafe: Address,
+  typedData: SafeDeployTypedData,
+): Promise<Hex> => {
+  if (!owner.account) {
+    throw new Error("Wallet not connected. Please connect your wallet first.");
+  }
+  return owner.signTypedData({
+    account: parentSafe,
+    domain: typedData.domain,
+    types: typedData.types,
+    primaryType: typedData.primaryType,
+    message: typedData.message,
+  } as Parameters<WalletClient["signTypedData"]>[0]);
+};
+
+/** The typed-data submit returns once the intent has executed on-chain. */
+const TYPED_DATA_DEPLOY_TIMEOUT_MS = 180_000;
+
+const completeSafeDeploy = async (
+  config: DeploySafeAccountConfig,
+  strategyBody: Record<string, unknown>,
+  body: Record<string, unknown>,
+  requestConfig?: { timeout: number },
+): Promise<SafeDeploymentResult> => {
+  const deployResponse = (await config.httpClient.post(
+    `${ENDPOINTS.SAFE_DEPLOY}?chainId=${config.chainId}`,
+    { ...body, ...strategyBody },
+    requestConfig,
+  )) as {
+    success: boolean;
+    safeAddress?: Address;
+    txHash?: string;
+    status: string;
+  };
+
+  if (!deployResponse.success) {
+    throw new Error(
+      `Safe deployment failed: ${JSON.stringify(deployResponse)}`,
+    );
+  }
+
+  return {
+    safeAddress: deployResponse.safeAddress || "0x",
+    txHash: deployResponse.txHash as Hash | undefined,
+    isDeployed: true,
+  };
+};
+
 export const deploySafeAccount = async (
   config: DeploySafeAccountConfig
 ): Promise<SafeDeploymentResult> => {
   try {
-    const { owner, httpClient, chainId, strategy = "safe_strategy" } = config;
+    const {
+      owner,
+      httpClient,
+      chainId,
+      publicClient,
+      safeOwnerAddress,
+      strategy,
+    } = config;
 
     if (!owner || !owner.account) {
       throw new Error(
@@ -257,21 +370,54 @@ export const deploySafeAccount = async (
     }
 
     console.log("strategy", strategy);
+    // Only send a strategy the caller set. The API stores one whenever it is
+    // present, including when the Safe is already deployed and nothing is left
+    // to sign. Callers that want the conservative default pass it explicitly.
+    const strategyBody = strategy ? { strategy } : {};
     // Step 1: Call backend to get userOpHashToSign
-    const prepareResponse = (await httpClient.post(
-      `${ENDPOINTS.SAFE_DEPLOY}?chainId=${chainId}`,
-      { strategy }
-    )) as {
-      success: boolean;
-      userOpHashToSign?: Hex;
-      status: string;
-    };
+    const prepareResponse = await postSafeDeployPrepare(
+      httpClient,
+      chainId,
+      strategyBody,
+    );
 
     console.log("prepareResponse", prepareResponse);
 
+    if (isSafeDeployPermissionsReady(prepareResponse)) {
+      return {
+        safeAddress: prepareResponse.safeAddress || "0x",
+        txHash: "0x0",
+        isDeployed: true,
+      };
+    }
+
+    if (prepareResponse.signingMode === "typed-data") {
+      if (!prepareResponse.typedData) {
+        throw new Error(
+          "Backend returned signingMode typed-data without typedData. Response: " +
+            JSON.stringify(prepareResponse),
+        );
+      }
+      const parentSafe = getAddress(safeOwnerAddress);
+      console.info(
+        `[ZyfaiSDK] safe-deploy typed-data chainId=${chainId} owner=${parentSafe}`,
+      );
+      const typedDataSignature = await signNestedSafeDeployTypedData(
+        owner,
+        parentSafe,
+        prepareResponse.typedData,
+      );
+      return completeSafeDeploy(
+        config,
+        strategyBody,
+        { typedDataSignature },
+        { timeout: TYPED_DATA_DEPLOY_TIMEOUT_MS },
+      );
+    }
+
     if (!prepareResponse.userOpHashToSign) {
       throw new Error(
-        "Backend did not return userOpHashToSign. Response: " +
+        "Backend did not return userOpHashToSign or typed-data to sign. Response: " +
           JSON.stringify(prepareResponse)
       );
     }
@@ -284,28 +430,48 @@ export const deploySafeAccount = async (
       message: { raw: userOpHashToSign },
     });
 
-    // Step 3: Call backend again with the signature to complete deployment
-    const deployResponse = (await httpClient.post(
-      `${ENDPOINTS.SAFE_DEPLOY}?chainId=${chainId}`,
-      { userOpSignature, strategy }
-    )) as {
-      success: boolean;
-      safeAddress?: Address;
-      txHash?: string;
-      status: string;
-    };
+    // The execution API registers `safeOwnerAddress` as the OwnableValidator owner. When that
+    // owner is a contract, `CheckSignatures.recoverNSignatures` only reaches it through the Safe
+    // `v == 0` sentinel; a bare 65-byte signature is ecrecovered to an EOA and the userOp fails
+    // with AA24. `owner.signMessage` already signed the EIP-191 digest the validator checks, so
+    // only the contract-signature envelope is missing.
+    const ownerAddress = getAddress(safeOwnerAddress);
+    // An unreachable RPC must not break the EOA deploy path, which needs no envelope. A contract
+    // owner then reaches the bundler unwrapped and fails with AA24, exactly as before this check.
+    const ownerCode = await publicClient
+      .getCode({ address: ownerAddress })
+      .catch((error: unknown) => {
+        console.warn(
+          `[ZyfaiSDK] Could not read code at owner ${ownerAddress}: ` +
+            `${(error as Error).message}. Submitting the owner signature unwrapped; ` +
+            "a contract owner will be rejected with AA24.",
+        );
+        return undefined;
+      });
+    const delegatedEoa = isEip7702Delegation(ownerCode);
+    const wrapContractSignature = hasPersistentContractCode(ownerCode);
+    const ownerKind = delegatedEoa
+      ? "eip7702"
+      : wrapContractSignature
+        ? "contract"
+        : "eoa";
+    console.info(
+      `[ZyfaiSDK] safe-deploy signature chainId=${chainId} owner=${ownerAddress} ` +
+        `ownerKind=${ownerKind} wrapped=${wrapContractSignature}`,
+    );
+    const signatureToSubmit = wrapContractSignature
+      ? buildSafeSignatureBytes([
+          {
+            signer: ownerAddress,
+            data: userOpSignature,
+            isContractSignature: true,
+          },
+        ])
+      : userOpSignature;
 
-    if (!deployResponse.success) {
-      throw new Error(
-        `Safe deployment failed: ${JSON.stringify(deployResponse)}`
-      );
-    }
-
-    return {
-      safeAddress: deployResponse.safeAddress || "0x",
-      txHash: deployResponse.txHash as Hash | undefined,
-      isDeployed: true,
-    };
+    return completeSafeDeploy(config, strategyBody, {
+      userOpSignature: signatureToSubmit,
+    });
   } catch (error) {
     throw new Error(
       `Failed to deploy Safe account: ${(error as Error).message}`
@@ -328,10 +494,24 @@ export const signSessionKey = async (
   allPublicClients?: PublicClient[],
   signingParams?: SigningParams
 ): Promise<{ signature: Hex; sessionNonces: bigint[] }> => {
-  const { owner, publicClient } = config;
+  const { owner, publicClient, safeOwnerAddress } = config;
 
   if (!owner || !owner.account) {
     throw new Error("Wallet not connected. Please connect your wallet first.");
+  }
+
+  const ownerAccountType = await getAccountType(
+    safeOwnerAddress,
+    publicClient,
+  );
+
+  if (ownerAccountType === "Safe") {
+    return signNestedOwnerSessionKey(
+      config,
+      sessions,
+      allPublicClients,
+      signingParams,
+    );
   }
 
   // Get the Safe account
@@ -383,6 +563,107 @@ export const signSessionKey = async (
       raw: sessionDetails.permissionEnableHash,
     },
   });
+
+  return {
+    signature,
+    sessionNonces,
+  };
+};
+
+const IS_MODULE_INSTALLED_ABI = [
+  {
+    type: "function",
+    name: "isModuleInstalled",
+    stateMutability: "view",
+    inputs: [
+      { name: "moduleTypeId", type: "uint256" },
+      { name: "module", type: "address" },
+      { name: "additionalContext", type: "bytes" },
+    ],
+    outputs: [{ type: "bool" }],
+  },
+] as const;
+
+/** Find which OwnableValidator deployment the child Safe routes owner signatures to. */
+async function resolveOwnerValidator(
+  publicClient: PublicClient,
+  childSafeAddress: Address,
+): Promise<Address> {
+  for (const candidate of OWNABLE_VALIDATOR_DEPLOYMENTS) {
+    const installed = await publicClient
+      .readContract({
+        address: childSafeAddress,
+        abi: IS_MODULE_INSTALLED_ABI,
+        functionName: "isModuleInstalled",
+        args: [1n, candidate, "0x"],
+      })
+      .catch(() => false);
+    if (installed) return candidate;
+  }
+  throw new Error(
+    `No known OwnableValidator is installed on Safe ${childSafeAddress}. ` +
+      "A nested Safe owner signature cannot be routed to a validator.",
+  );
+}
+
+async function signNestedOwnerSessionKey(
+  config: SafeAccountWriteConfig,
+  sessions: Session[],
+  allPublicClients?: PublicClient[],
+  signingParams?: SigningParams,
+): Promise<{ signature: Hex; sessionNonces: bigint[] }> {
+  const { owner, publicClient, safeOwnerAddress } = config;
+
+  const derivedChild = (await getSafeAccount(config)).address;
+  const childSafeAddress = getAddress(
+    config.childSafeAddress ?? derivedChild,
+  );
+  const account = getAccount({
+    address: childSafeAddress,
+    type: "safe",
+  });
+
+  const clients = allPublicClients || [publicClient];
+  const sessionNonces = await Promise.all(
+    sessions.map((session) => {
+      const sessionChainId = Number(session.chainId);
+      const client =
+        clients.find((c) => c.chain?.id === sessionChainId) || publicClient;
+
+      return getSessionNonce({
+        client,
+        account,
+        permissionId: getPermissionId({
+          session,
+        }),
+      });
+    }),
+  );
+
+  const permitGenericPolicy = signingParams?.permitGenericPolicy ?? true;
+
+  const typedData = buildMultiChainSessionTypedData({
+    childSafeAddress,
+    sessions,
+    sessionNonces,
+    permitGenericPolicy,
+  });
+
+  // `session.sessionValidator` validates the session key itself, not the parent Safe. The child
+  // Safe routes `isValidSignature` to the validator named in the first 20 bytes, so this must be
+  // the OwnableValidator that holds the parent Safe as owner — the one the execution API installed
+  // at deployment. Both known deployments are in use, so resolve the installed one.
+  const ownerValidator = await resolveOwnerValidator(
+    publicClient,
+    childSafeAddress,
+  );
+
+  const rawSignature = await signMultiChainSessionTypedData(owner, typedData);
+  const signature = wrapNestedSafeOwnerSignature(
+    safeOwnerAddress,
+    rawSignature,
+    ownerValidator,
+  );
 
   return {
     signature,
