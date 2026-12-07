@@ -1,3 +1,4 @@
+import { parseEventLogs } from "viem";
 /**
  * Zyfai SDK Main Class
  */
@@ -6545,7 +6546,7 @@ export class ZyfaiSDK {
     if (!this.sessionEoa || !isAddressEqual(getAddress(userAddress), this.sessionEoa)) {
       throw new Error("Carry requires the authenticated owner address");
     }
-    if (this.sessionChannel === "mcp") {
+    if (this.sessionChannel === "agent") {
       throw new Error("Carry requires owner authentication; use the Zyfai carry page");
     }
   }
@@ -6611,6 +6612,15 @@ export class ZyfaiSDK {
     await this.assertCarryOwner(reference.userAddress);
     const me = await this.httpClient.get<{ smartWallet?: Address }>(ENDPOINTS.USER_ME);
     if (!me.smartWallet || !isAddressEqual(me.smartWallet, reference.safeAddress)) throw new Error("Carry reference does not match the owner's agent wallet");
+    // Verify the exact owner-to-agent transfer before registration. A Safe
+    // transaction hash must be the executed chain transaction, not safeTxHash.
+    const receipt = await getChainConfig(CARRY_CHAIN_ID, this.rpcUrls).publicClient.getTransactionReceipt({ hash: txHash as Hex });
+    if (receipt.status !== "success") throw new Error("Carry transfer did not succeed");
+    const transfers = parseEventLogs({ abi: ERC20_ABI, eventName: "Transfer", logs: receipt.logs, strict: true });
+    const matches = transfers.filter((log) => isAddressEqual(log.address, CARRY_TOKEN_ADDRESS) &&
+      isAddressEqual(log.args.from, reference.userAddress) &&
+      isAddressEqual(log.args.to, reference.safeAddress) && log.args.value === BigInt(reference.amount));
+    if (matches.length !== 1) throw new Error("Expected exactly one confirmed cbBTC transfer matching the carry reference");
     return this.httpClient.post<CarryDepositRegistration>(ENDPOINTS.LOG_DEPOSIT, {
       chainId: CARRY_CHAIN_ID, transaction: txHash, token: CARRY_TOKEN_ADDRESS,
       amount: reference.amount, carryPositionId: reference.carryPositionId,
