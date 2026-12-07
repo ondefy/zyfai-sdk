@@ -1,43 +1,88 @@
 name: Release
 
 on:
-  push:
+  pull_request:
     branches: [release]
+    types: [closed]
   workflow_dispatch:
 
+# Check out the current branch tip after acquiring this lock so concurrent
+# promotions are included in the next available run.
 concurrency:
   group: sdk-release
   cancel-in-progress: false
 
 permissions:
   contents: write
-  pull-requests: write
 
 jobs:
   release:
-    if: github.ref == 'refs/heads/release'
+    if: >-
+      (github.event_name == 'pull_request' && github.event.pull_request.merged == true) ||
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/release')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: release
           fetch-depth: 0
+
+      - name: Validate promotion history
+        if: github.event_name == 'pull_request'
+        env:
+          PROMOTED_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          # Preserve the ancestry that keeps consumed changesets deleted on
+          # subsequent main -> release promotions.
+          git merge-base --is-ancestor "$PROMOTED_SHA" HEAD || {
+            echo 'Release promotions must use Create a merge commit, not squash or rebase.' >&2
+            exit 1
+          }
+
+      - name: Check publishing secret
+        env:
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          test -n "$NPM_TOKEN" || {
+            echo 'Add the NPM_TOKEN repository secret with publish access to @zyfai/sdk.' >&2
+            exit 1
+          }
 
       - uses: actions/setup-node@v4
         with:
-          node-version: "20"
+          node-version: "22"
           registry-url: https://registry.npmjs.org
           cache: npm
 
       - run: npm ci
 
-      - name: Version, check, and publish
-        uses: changesets/action@v1
-        with:
-          version: npm run version-packages
-          commit: "chore: release"
-          title: "chore: release"
-          publish: npm run release
+      - name: Version accumulated changesets
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: bash .github/scripts/version-release.sh
+
+      - run: npm run check
+
+      - name: Save release before publishing
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add package.json package-lock.json CHANGELOG.md .changeset
+          if ! git diff --cached --quiet; then
+            git commit -m "chore: release $(node -p 'require("./package.json").version')"
+            # Fail on a concurrent branch update before anything reaches npm.
+            git push origin HEAD:release
+          fi
+
+      - name: Publish to npm
+        run: npm run release
+        env:
           NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+
+      - name: Push release tag
+        run: |
+          # Recreate a missing tag when retrying after npm succeeded.
+          npm run changeset -- tag
+          version="$(node -p 'require("./package.json").version')"
+          git push origin "refs/tags/v${version}"

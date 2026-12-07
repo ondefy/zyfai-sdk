@@ -31,7 +31,7 @@ This package uses [Changesets](https://github.com/changesets/changesets) for ver
 
 ### Adding a changeset
 
-When your PR includes user-facing SDK changes:
+Every PR targeting `main` must include a new changeset for `@zyfai/sdk`, including docs, tests, and CI changes:
 
 ```bash
 npm run changeset
@@ -45,7 +45,7 @@ Commit the generated file in `.changeset/` with your PR.
 
 ### Publishing (maintainers)
 
-Merge a release PR into `release`; CI versions, runs `npm run check`, and publishes to npm. Details: [`docs/RELEASING.md`](docs/RELEASING.md).
+Merge a promotion PR from `main` into `release` using **Create a merge commit**. GitHub Actions runs `changeset version`, validates the SDK, commits the version/changelog/lockfile updates on `release`, and publishes to npm using the `NPM_TOKEN` secret. Details and retry instructions: [`docs/RELEASING.md`](docs/RELEASING.md).
 
 ## Prerequisites
 
@@ -79,29 +79,19 @@ const sdk = new ZyfaiSDK("your-api-key");
 
 ### Connect Account
 
-The SDK accepts either a private key or a modern wallet provider. **The SDK automatically authenticates the user via SIWE (Sign-In with Ethereum) when connecting.**
+Connect the customer's existing wallet provider. The SDK performs SIWE authentication automatically.
 
 ```typescript
-// Option 1: With private key (chainId required)
-await sdk.connectAccount("0x...", 8453);
-
-// Option 2: With wallet provider (chainId optional - uses provider's chain)
 const provider = await connector.getProvider();
-await sdk.connectAccount(provider); // SDK detects chain from provider
-
-// Option 3: With EIP-1193 provider
-const provider = window.ethereum; // Client passes this from their frontend
-await sdk.connectAccount(provider); // Automatically uses provider's current chain
-
-// Now call methods with explicit user addresses
-const userAddress = "0xUser...";
-await sdk.deploySafe(userAddress, 8453);
+const chainId = 8453; // match the connected wallet
+const userAddress = await sdk.connectAccount(provider, chainId);
 ```
 
-**Note:**
-
-- When using a wallet provider, the SDK automatically detects the chain from the provider. You can optionally specify `chainId` to override.
-- The SDK automatically performs SIWE authentication when connecting, so you don't need to call any additional authentication methods.
+Wait for authentication before enabling deposit or withdrawal actions. For an existing
+Safe treasury, the returned address must be the parent Safe, not an individual owner
+or the Zyfai child. See the [nested Safe integration guide](https://docs.zyf.ai/docs/sdk/nested-safe-deposit).
+Backend-owned EOA agents can use a private-key input; see the
+[agent quickstart](https://docs.zyf.ai/docs/sdk/agent-quickstart).
 
 ### Disconnect Account
 
@@ -134,15 +124,17 @@ This method:
 > - The address is always the backend-assigned one; it is **never** derived with
 >   `getDeterministicSafeAddress`.
 >
-> Net effect: onboarding a predeployed wallet takes a **single signature — the
-> USDC deposit** (no wallet-deploy or session-key signatures).
+> Onboarding a pool wallet takes a single funding signature. Eligible direct
+> first deposits use a sponsored ERC-2612 permit.
 >
-> **Registering the deposit (do not skip).** For pool wallets, an on-chain
+> **Registering a wallet transfer.** For pool wallets, an on-chain
 > ERC-20 transfer alone does **not** subscribe the user. The backend must also
 > receive `POST /users/log_deposit` with a **user JWT** (`Authorization: Bearer
 > …`) from SIWE — your SDK API key is not enough (that call returns **401**).
 > Without a successful `log_deposit`, ownership is not rotated, the session key
 > is not activated, and funds sit idle in the Safe.
+>
+> For sponsored permit deposits, the execution API registers the confirmed pull.
 >
 > The pool's ERC-7579 module addresses are exported as reference constants
 > (`POOL_MODULE_ADDRESSES`, `INTENT_SMART_SESSIONS`, `PROXY_EXECUTOR`, …) for
@@ -260,8 +252,7 @@ Connect account for signing transactions and authenticate via SIWE. Accepts eith
 
 - `account`: Private key string or wallet provider object (EIP-1193 provider, viem WalletClient, etc.)
 - `chainId`: Target chain ID
-  - **Required** for private key
-  - **Optional** for wallet providers (auto-detects from provider)
+  - Pass explicitly to match the connected wallet network.
   - Default: 8453 (Base)
 
 **Returns:** Connected wallet address
@@ -275,13 +266,47 @@ Connect account for signing transactions and authenticate via SIWE. Accepts eith
 **Examples:**
 
 ```typescript
-// With private key (chainId required)
-await sdk.connectAccount("0x...", 8453);
-
-// With wallet provider (chainId optional)
 const provider = await connector.getProvider();
-await sdk.connectAccount(provider); // Uses provider's current chain
+const userAddress = await sdk.connectAccount(provider, chainId);
 ```
+
+**Nested Safe owners:** use the parent Safe's WalletConnect or Safe App provider.
+Pass the authenticated parent address and its deployed chain to the SDK. After
+`connectAccount`, call `getNestedSafeOnboardingStatus(parent, chainId)` to see
+which step is next (`deploy`, `deposit`, or `withdraw`). When `suggestedStep` is
+`deploy`, call `deploySafe` (nested owners get session registration in that path).
+Then fund with `sendDeposit`; owners confirm transfers in Safe{Wallet}. Use the
+object form for direct deposits to capture an exact proposal reference:
+
+```typescript
+const sent = await sdk.sendDeposit({
+  userAddress,
+  chainId,
+  amount: "100000000",
+  asset: "USDC",
+  onSafeProposal: async (reference) => {
+    await savePendingProposal(reference); // your app's durable, operation-scoped storage
+  },
+});
+await saveDepositId(sent.registration.id); // your app's storage
+await sdk.waitForDepositCredit(sent.registration.id, chainId);
+await sdk.waitForDepositPosition(sent.registration.id, chainId);
+```
+
+If interrupted after submission, reconnect the same parent and call
+`sdk.resumeNestedSafeDeposit(reference)` with the stored reference. A new
+`sendDeposit` starts a new proposal; equal amounts do not identify a retry.
+If no reference was captured, reconcile the Safe transaction queue before retrying.
+
+Withdraw with `withdrawFunds(userAddress, chainId, amount, asset)` and persist its
+lifecycle ID. Use `getWithdrawStatus`, `waitForWithdrawSettlement` and
+`waitForWithdrawComplete` rather than submitting again. The standard payout
+returns to the authenticated parent Safe.
+
+See the [nested Safe integration guide](https://docs.zyf.ai/docs/sdk/nested-safe-deposit)
+and [getNestedSafeOnboardingStatus](https://docs.zyf.ai/docs/sdk/api/get-nested-safe-onboarding-status)
+for the recommended frontend flow. Use the SDK for deploy, deposit, and withdraw;
+do not derive child addresses locally or ask customers to connect the child Safe.
 
 ##### `disconnectAccount(): Promise<void>`
 
@@ -323,9 +348,39 @@ Get the Smart Wallet (Safe) address for a user.
 }
 ```
 
+##### `getNestedSafeOnboardingStatus(userAddress: string, chainId: SupportedChainId): Promise<NestedSafeOnboardingStatusResponse>`
+
+Nested-parent onboarding snapshot after SIWE. Requires `connectAccount()` with the parent Safe.
+
+**Parameters:**
+
+- `userAddress`: Parent Safe address from `connectAccount`
+- `chainId`: Target chain ID (session readiness is per chain)
+
+**Returns:**
+
+```typescript
+{
+  success: boolean;
+  userAddress: string;
+  chainId: number;
+  status: {
+    isNestedOwner: boolean;
+    childRegistered: boolean;
+    childDeployed: boolean;
+    sessionActive: boolean;
+    hasPortfolioBalance: boolean;
+    suggestedStep: "deploy" | "deposit" | "withdraw" | "ready";
+    child: SmartWalletResponse | null;
+  };
+}
+```
+
+Gate treasury UI on `status.suggestedStep`. Docs: [nested Safe guide](https://docs.zyf.ai/docs/sdk/nested-safe-deposit), [API reference](https://docs.zyf.ai/docs/sdk/api/get-nested-safe-onboarding-status).
+
 ##### `deploySafe(userAddress: string, chainId: SupportedChainId, strategy?: Strategy): Promise<DeploySafeResponse>`
 
-> **Deprecated** for partner integrations. Prefer `sendDeposit()` — predeployed Safes and session keys are handled on first deposit. This method remains available for legacy flows and emits a console warning when called.
+> For EOA onboarding, prefer `sendDeposit()`, which orchestrates account setup. **Parent Safe treasuries** call `deploySafe` when `getNestedSafeOnboardingStatus` returns `suggestedStep: "deploy"`.
 
 Deploy a Safe smart wallet for a user. **Deployment is handled by the backend API**, which manages all RPC calls and bundler interactions. This avoids rate limiting issues.
 
@@ -376,11 +431,89 @@ Add a wallet address to the SDK API key's allowedWallets list. This endpoint req
 
 ### 3. Session Keys
 
+#### Verify a Smart Sessions v1 enable message
+
+For the legacy EOA-owner personal-sign flow, construct an exact, ordered payload
+from the same inputs used by the signer. All flags are explicit: do not guess
+or substitute defaults. For the frontend flow, the Smart Sessions address must
+match the address used by its installed Rhinestone module SDK, which may differ
+from another validator installed on the account.
+
+```ts
+import {
+  buildV1ChainSessions, serializeV1ChainSessions, parseV1ChainSessions,
+  hashV1SessionEnable, type V1SessionEnableInput,
+} from "@zyfai/sdk";
+
+// These values must come from the actual pending signature request.
+// Repeat the entry for every chain, in exactly the signer's order.
+declare const actualInput: V1SessionEnableInput;
+const payload = buildV1ChainSessions([actualInput]);
+const jsonForReviewer = serializeV1ChainSessions(payload);
+
+// The reviewer receives the full JSON and recomputes locally.
+const reviewedPayload = parseV1ChainSessions(jsonForReviewer);
+const { permissionEnableHash, personalSignDigest } = hashV1SessionEnable(reviewedPayload);
+console.log({ permissionEnableHash, personalSignDigest });
+```
+
+Each `V1SessionEnableInput` requires the smart-account address, Smart Sessions
+contract address, nonce, three permission flags, and a session containing chain
+ID, session validator and initialisation bytes, salt, paymaster flag, user-op
+policies, ERC-7739 policies and permitted actions. Each action includes its
+contract address, four-byte selector and policy addresses and initialisation
+bytes. The JSON format represents chain IDs and nonces as decimal strings.
+Keep array order and all bytes unchanged. The helper rejects missing fields,
+invalid addresses, malformed bytes, invalid integer ranges and numeric JSON
+chain IDs or nonces.
+
+Compare `permissionEnableHash` byte-for-byte with the wallet's displayed
+message. The EIP-191 digest is different from that displayed message. Review
+and decode every policy independently against the actual contracts and ABIs: a
+matching hash does not establish what policy bytes mean or that permissions are
+safe. The application must supply the exact payload; the helper cannot recover
+it from a hash, verify on-chain state, or verify that the export is the one
+passed to the wallet. Regenerate the package whenever inputs or nonces change.
+
+#### Verify an owner-signed user operation
+
+Partner smart accounts sign their deployment, module installs and session
+enable as one ERC-4337 v0.7 user operation. The wallet shows only the 32-byte
+user operation hash (`message - 0x…`). Ask the app for the exact user operation
+JSON before signing, then recompute the hash and decode the calls offline:
+
+```ts
+import { readFileSync } from "node:fs";
+import { parseUserOperationJson, hashUserOperationV07, decodeUserOperationCalls } from "@zyfai/sdk";
+
+const userOp = parseUserOperationJson(readFileSync("userop.json", "utf8"));
+console.log(hashUserOperationV07(userOp, 8453)); // must equal the wallet's message
+console.dir(decodeUserOperationCalls(userOp), { depth: null });
+```
+
+From a checkout of this repository, `npm run build` then
+`npx tsx examples/verify-user-operation.ts userop.json 0x<wallet message>`
+prints the hash, `MATCH` or `MISMATCH`, and a readable list of the calls.
+
+The JSON uses the unpacked v0.7 fields (`sender`, `nonce`, `factory`,
+`factoryData`, `callData`, gas limits and fees, `paymaster`,
+`paymasterVerificationGasLimit`, `paymasterPostOpGasLimit`, `paymasterData`).
+Integers are decimal or hex strings. The hash covers every field except the
+signature, so it must be the final operation, after gas and paymaster data
+are filled. A single changed byte gives a different hash.
+
+`decodeUserOperationCalls` unwraps the Safe7579 first-deploy `setupSafe`,
+ERC-7579 `execute`, `setRegistry`, `installModule` and Smart Sessions
+`enableSessions`. For a session, check the session signers in
+`sessionValidatorInitData` and that every action targets only the modules you
+expect. Any other call is returned with its target and selector only: decode
+it yourself. A matching hash proves what you sign, not that it is safe.
+
 Session keys enable delegated transaction execution without exposing the main private key.
 
-#### Simple Usage (Legacy — deprecated)
+#### Simple Usage
 
-> **Deprecated** for partner integrations. Prefer `sendDeposit()` — predeployed wallets already have the agent session enabled. This method remains available for legacy flows and emits a console warning when called.
+> Advanced/legacy method. New partner integrations should let `sendDeposit()` establish session readiness. The explicit example below is for legacy EOA integrations, not Safe treasury frontends.
 
 The SDK automatically fetches optimal session configuration from Zyfai API:
 
@@ -412,27 +545,42 @@ console.log("User ID:", result.userId);
 - The SDK proactively checks if the user already has an active session key and returns early without requiring any signature if one exists
 - The user record must have `smartWallet` and `chainId` set (predeployed assignment / first deposit)
 - Protocol selection is **not** touched by `createSessionKey` — it's set by `deploySafe` and on the first `sendDeposit` call if USDC `chains` are still empty
-- **Deprecated**: prefer `sendDeposit()` for partner onboarding; `createSessionKey` remains for legacy flows
+- Prefer `sendDeposit()` for partner onboarding; `createSessionKey` stays the explicit entry point for owners that are not predeployed
 - When `alreadyActive` is `true`, `sessionKeyAddress` and `signature` are not available in the response
 
 ### 4. Send a Deposit
 
-Transfer tokens to your Safe smart wallet. Token address is automatically selected based on chain and the requested asset (defaults to USDC):
+Fund your Safe smart wallet. The SDK selects the token address from the chain and asset.
 
 - **Ethereum Mainnet (1), Base (8453), Arbitrum (42161)**: USDC (default) or WETH
 - **Ethereum Mainnet (1), Base (8453)**: EURC (6 decimals; not available on Arbitrum)
+- **Ethereum Mainnet (1) only**: USDT and PYUSD (6 decimals)
+- **Ethereum Mainnet (1), Arbitrum (42161)**: WBTC (8 decimals; not available on Base — cbBTC is a separate asset)
 - **Base (8453) only**: NVDAc (8 decimals) — tokenized NVIDIA equity, see [Tokenized equities](#tokenized-equities-nvdac)
 
 **Minimum portfolio balance (enforced on Safe balance + deposit amount):**
 
-- Ethereum Mainnet (1) / USDC or EURC: 10,000 units
-- Base (8453) and Arbitrum (42161) / USDC or EURC: 10 units
+- Ethereum Mainnet (1) / USDC, EURC, USDT, or PYUSD: 10,000 units
+- Base (8453) and Arbitrum (42161) / USDC or EURC: 10 units (EURC is not on Arbitrum)
 - WETH: about **$10,000** of ETH on Ethereum Mainnet, **$10** on Base and Arbitrum
+- WBTC: about **$10,000** of BTC on Ethereum Mainnet, **$10** on Arbitrum
 - NVDAc: about **$10** on Base
 
-Minimums for WETH and NVDAc are quoted in dollars and converted at deposit time from the live USD price (Data API `GET /api/v2/price?token=eth` and `?token=nvdac`, same API key as the SDK), so the on-chain threshold moves with the market.
+Minimums for WETH, WBTC and NVDAc are quoted in dollars and converted at deposit time from the live USD price (Data API `GET /api/v2/price?token=eth`, `?token=wbtc` and `?token=nvdac`, same API key as the SDK), so the on-chain threshold moves with the market.
 
 Top-ups smaller than the minimum are allowed if the Safe already holds enough of the asset to meet it after the deposit.
+
+For a direct first deposit into a reserved pool Safe, `sendDeposit()` and `sendDirectDeposit()` request a typed-data signature when the execution API enables the token on that chain. Zyfai sponsors the pull and returns the normal deposit registration. Other direct deposits use a wallet transfer.
+
+If the permit response is interrupted or times out, check its status before retrying:
+
+```typescript
+const intent = await sdk.getFirstPermitDepositStatus(userAddress);
+if (intent?.depositId) {
+  await sdk.waitForDepositCredit(intent.depositId, intent.chainId);
+}
+```
+
 
 ```typescript
 // Send 10 USDC (6 decimals) to Safe on Base.
@@ -465,17 +613,31 @@ if (credited.status === "credited") {
 **Note:**
 
 - Amount must be in least decimal units. For USDC (6 decimals): 1 USDC = 1000000
-- `asset` is required (`"USDC"`, `"WETH"`, `"EURC"`, or `"NVDAc"` — EURC on Mainnet/Base only, NVDAc on Base only); token address is selected from that for the chain. Depositing an asset on a chain where it does not exist throws before any transfer.
-- The total Safe balance must meet the per-asset minimum after the deposit (see above). WETH uses a live ETH/USD price, so the wei threshold moves with the market.
-- Call `connectAccount()` on the **same** `ZyfaiSDK` instance before `sendDeposit()`. The method uses that session's JWT when it calls `log_deposit` after the transfer.
-- `sendDeposit()` confirms the ERC-20 transaction and registers its lifecycle, then returns its ID. Call `waitForDepositCredit()` only when the UI needs to wait for custody credit; otherwise track it later with `getDepositStatus()`.
-- `depositFunds()` remains a compatibility wrapper that calls both steps and waits through the normal completion window; it **rejects** if credit is not confirmed in that window (track in-flight deposits with `getDepositStatus()` or call `waitForDepositCredit()` with a longer `timeoutMs`).
-- If first-deposit protocol patching fails, the transfer still runs. `sendDeposit()` throws if deposit registration is not accepted; retry `logDeposit()` after `connectAccount()`.
-- **First deposit only** (before transfer + `log_deposit`): if the USDC profile has no `chains` yet, the SDK patches protocols for **USDC, WETH, EURC, and NVDAc**, each across the chains it exists on (EURC on Mainnet/Base, NVDAc on Base → `assetTypeSettings.[usdc|eth|eurc|nvdac]`). Pass optional `strategy` (`"conservative"` default, `"aggressive"` or `"yieldmaxxing"`) — same role as the former `deploySafe` strategy argument. Later deposits skip this.
-- **`strategy` is ignored on later deposits, and no error is raised.** Re-running the patch would overwrite a protocol selection the user may have customised, so passing `"yieldmaxxing"` to an account that has already deposited leaves it on its current strategy. To change an existing account, call `updateUserProfile({ asset, strategy })` for each asset concerned:
+- `asset` is required (`"USDC"`, `"WETH"`, `"EURC"`, `"USDT"`, `"PYUSD"`, `"NVDAc"`, or `"WBTC"` — EURC on Mainnet/Base, USDT and PYUSD on Mainnet, NVDAc on Base, WBTC on Mainnet/Arbitrum); token address is selected from that for the chain. Depositing an asset on a chain where it does not exist throws before any transfer.
+- The total Safe balance must meet the per-asset minimum after the deposit (see above). WETH and WBTC use a live USD price, so the least-unit threshold moves with the market. WBTC has 8 decimals: 1 WBTC = 100000000.
+- Call `connectAccount()` on the **same** `ZyfaiSDK` instance before `sendDeposit()`. The SDK uses that session's JWT to submit a permit or register a wallet transfer.
+- `sendDeposit(userAddress, chainId, amount, asset)` funds the Safe directly when the wallet already holds the collateral. Pass an object with `spendToken` when the wallet holds a different token or the same token on another chain: the execution API quotes Relay, the wallet signs, and the Safe receives `asset`. Same-chain ETH into WETH wraps in the wallet (`spendToken: "ETH"`). `sendDirectDeposit` and `sendSwapDeposit` are the two steps `sendDeposit` chooses between. Optional `slippageBps` on a swap defaults to 200 (max 500) and is fixed when the funding order is created. Omit it to use the server default. A later `sendSwapDeposit({ orderId })` ignores a new `slippageBps` and signs the stored order.
 
   ```typescript
-  await sdk.updateUserProfile({ asset: "USDC", strategy: "yieldmaxxing" });
+  const swapped = await sdk.sendDeposit({
+    userAddress,
+    chainId: 8453,
+    asset: "WETH",
+    amount: "10000000",
+    spendToken: "0xaf88d065e77c8cC2239327C5EDb3A432268e5831",
+    spendChainId: 42161,
+    slippageBps: 200,
+  });
+  ```
+
+- `sendDeposit()` confirms the transfer (or the Relay fill) and registers its lifecycle, then returns its ID. Call `waitForDepositPosition()` when the UI should wait until allocation finishes. `waitForDepositCredit()` is the shorter wait for credited balance only.
+- `depositFunds()` remains a compatibility wrapper that calls both steps and waits through the normal completion window; it **rejects** if credit is not confirmed in that window (track in-flight deposits with `getDepositStatus()` or call `waitForDepositCredit()` with a longer `timeoutMs`).
+- If first-deposit protocol patching fails, funding still proceeds. If registration fails after a wallet transfer, use the transfer hash to retry `logDeposit()` after `connectAccount()`.
+- **First deposit only** (before transfer + `log_deposit`): if the USDC profile has no `chains` yet, the SDK patches protocols for **USDC, WETH, EURC, USDT, PYUSD, NVDAc, and WBTC**, each across the chains it exists on (EURC on Mainnet/Base, USDT and PYUSD on Mainnet, NVDAc on Base, WBTC on Mainnet/Arbitrum → `assetTypeSettings.[usdc|eth|eurc|usdt|pyusd|nvdac|wbtc]`). Pass optional `strategy` (`"conservative"` default, `"aggressive"` or `"yieldmaxxing"`) — same role as the former `deploySafe` strategy argument. That first write also opts each configured asset into vaults added later (`autoSelectProtocols`). Later deposits skip this.
+- **`strategy` is ignored on later deposits, and no error is raised.** Re-running the patch would overwrite a protocol selection the user may have customised, so passing `"yieldmaxxing"` to an account that has already deposited leaves it on its current strategy. To change an existing account, use `setStrategyWithProtocols` or `setAssetStrategy` (not `updateUserProfile` alone):
+
+  ```typescript
+  await sdk.setStrategyWithProtocols({ strategy: "yieldmaxxing" });
   ```
 
 #### Deposit With an External Wallet (Sponsored Transactions)
@@ -581,14 +743,14 @@ if (result.success) {
 - The SDK authenticates via SIWE before calling the withdrawal endpoints
 - Withdrawals are processed asynchronously - the `txHash` may not be immediately available
 - Check the `message` field for the withdrawal status
-- Use `getHistory()` to track the withdrawal transaction once it's processed
+- Persist the withdrawal lifecycle ID and poll `getWithdrawStatus()` or `waitForWithdrawComplete()`. Do not submit a second withdrawal to check status.
 
 **Delayed withdrawals (`yieldmaxxing` strategy)**
 
 Positions held in protocols with asynchronous withdrawals (Ipor, Superform)
 cannot be exited on demand. For those the backend sends the immediately
 available portion straight away, then queues a redemption for the rest and
-forwards the funds to the EOA once the protocol releases them — roughly a day
+forwards the funds to the authenticated owner (EOA or parent Safe) once the protocol releases them — roughly a day
 on Ipor, three on Superform.
 
 The user has nothing else to call, but `withdrawFunds` returns as soon as the
@@ -638,6 +800,33 @@ const redeeming = (portfolio.pendingAsyncWithdrawals ?? []).some(
     (w.status === "REQUESTED" || w.status === "CLAIMABLE")
 );
 ```
+
+### Claim rZFI Rewards
+
+rZFI accrues to the user's Safe on Base. Build the claim as an unsigned
+transaction and sign and send it with your own signer, like
+`buildDepositTransfer`:
+
+```typescript
+const tx = await sdk.buildRzfiClaimTransaction(userAddress);
+// tx.claimableAmount (wei), tx.to, tx.data, tx.value
+
+// Send from userAddress on Base (8453). Any other sender reverts.
+const hash = await walletClient.sendTransaction({
+  account: userAddress,
+  chain: base,
+  to: tx.to,
+  data: tx.data,
+  value: BigInt(tx.value),
+});
+```
+
+The sender pays the gas (about 250k on Base). It throws when there is nothing
+to claim, or asks you to retry while Merkl's reward tree is updating on-chain.
+
+For a gas-sponsored claim, use `prepareRzfiClaim(userAddress)`, sign the
+returned `userOpHashToSign` (personal_sign of the raw hash), then
+`submitRzfiClaim(userAddress, signature)`.
 
 ### 6. Get Available Protocols
 
@@ -726,7 +915,7 @@ is the most common mistake:
 An in-flight amount is **no longer withdrawable**. A `withdrawFunds` call only
 reaches positions in the current snapshot and idle Safe balances, and the
 in-flight amount is in neither — calling it again will not pull those funds out
-any faster, nor will it fail with an error. They land on the user's EOA on
+any faster, nor will it fail with an error. They land on the authenticated owner's address on
 their own once the protocol releases them, so the right UI is to show them as
 pending with their `estimatedClaimAt`, never to offer them for withdrawal.
 
@@ -843,7 +1032,7 @@ console.log("Active protocols:", userDetails.user.protocols.length); // Should b
 
 **Note**:
 - User must be authenticated (automatically done via `connectAccount()`)
-- Clears protocols for USDC, WETH, EURC, and NVDAc
+- Clears protocols for USDC, WETH, EURC, USDT, PYUSD, NVDAc, and WBTC
 - To resume operations, call `resumeAgent()` or `updateUserProfile()` with the desired protocols
 
 #### Splitting Management
@@ -900,9 +1089,13 @@ if (result.success) {
 const tvl = await sdk.getTVL();
 console.log("Total TVL:", tvl.totalTvl);
 
-const volume = await sdk.getVolume();
+const volume = await sdk.getVolume(); // "usdc" (default), "eth", "eurc", or "usdt"
 console.log("Total Volume:", volume.volumeInUSD);
+
+const usdtVolume = await sdk.getVolume("usdt");
 ```
+
+`volumeInUSD` is summed in the asset's own units: dollars for `usdc` and `usdt`, ETH for `eth`, EUR for `eurc`.
 
 #### Get Active Wallets
 
@@ -964,7 +1157,8 @@ console.log("Chain ID:", firstTopup.chainId);
 const history = await sdk.getHistory(walletAddress, 8453, {
   limit: 50,
   fromDate: "2024-01-01",
-  assetType: "eth",
+  assetType: "eth", // usdc | eth | eurc | usdt | pyusd | nvdac | wbtc
+  // rebalanceLegs: true marks async rebalance request, claim, and redeploy rows
 });
 history.data.forEach((tx) => {
   console.log(tx.action, tx.transactionHash);
@@ -1049,7 +1243,7 @@ console.log("By chain (with rZFI):", apyHistory.weightedApyWithRzfiAfterFeeByCha
 #### Get Conservative Opportunities (Low Risk)
 
 ```typescript
-// Filter by chain and/or asset
+// Live pools. Pass "not_live" as the third argument for retired pools.
 const conservativeOpps = await sdk.getConservativeOpportunities(8453, "USDC");
 conservativeOpps.data.forEach((o) => {
   console.log(`${o.protocolName} - ${o.poolName}: ${o.apy}% APY`);
@@ -1098,9 +1292,15 @@ but the funds are in flight in between. See
 
 `updateUserProfile({ asset, strategy })` stores a strategy but does **not**
 compute the protocol list that goes with it, so on its own it leaves the asset
-with nothing to deploy into. `setAssetStrategy` does both in one call:
+with nothing to deploy into. `setAssetStrategy` does both in one call for one
+asset. `setStrategyWithProtocols` does the same for one asset or for every
+entry in `getManagedAssets()` when `asset` is omitted:
 
 ```typescript
+const profiles = await sdk.setStrategyWithProtocols({
+  strategy: "yieldmaxxing",
+});
+// Or a single asset:
 const profile = await sdk.setAssetStrategy({
   asset: "NVDAc",
   strategy: "yieldmaxxing",
@@ -1111,7 +1311,7 @@ console.log(profile.protocols); // Ipor + Superform
 | Parameter | Default | Notes |
 | --- | --- | --- |
 | `asset` | — | Required |
-| `strategy` | the asset's current one | Omit it to recompute the protocol list without changing strategy |
+| `strategy` | the asset's current one | Omit it to recompute the protocol list without changing strategy. Passing one opts the asset into vaults added later |
 | `chains` | every chain the asset exists on | **Additive** — chains already enabled are kept, so this cannot disable one |
 
 This is the method to reach for when changing an existing account's strategy,
@@ -1163,6 +1363,17 @@ nothing to deploy into. See [Set an asset's strategy](#set-an-assets-strategy).
 const apyPerStrategy = await sdk.getAPYPerStrategy(false, 7, "conservative", 8453, "USDC");
 console.log("APY per strategy:", apyPerStrategy.data);
 // Each item includes average_apy_withFee and average_apy_with_rzfi_withFee
+```
+
+### Base Merkl Campaign APR
+
+Current APR of Zyfai's Merkl incentive campaigns on Base (paid on top of
+strategy yield). APR is a decimal: `0.011` = 1.1%.
+
+```typescript
+const campaigns = await sdk.getBaseMerklCampaigns();
+// [{ id: "base/rzfi", name, apr, tvlUsd, activeWallets, rewardToken,
+//    totalRewards, dailyRewardAmount, startDate, endDate, isActive }, ...]
 ```
 
 ### 12. SDK API Key Management
@@ -1292,11 +1503,18 @@ main();
 
 ### Example 2: Browser Integration with React
 
+Demo only. Constructing the SDK in the page ships the API key in the bundle, so it is public. A native app binary can be unpacked the same way. In production, keep the key on your backend and proxy calls to Zyfai. The user still signs SIWE on the device.
+
+The key alone cannot move funds: deposits and withdrawals need that user's SIWE session and their signature. It can call the data APIs on your quota, list the wallets onboarded under the key (and their TVL), and register extra wallets onto the key.
+
+CORS applies only when a **browser** calls Zyfai directly. Send us the page origin to whitelist. An iOS or Android app, and a server-side proxy, do not send a browser `Origin` and do not need one.
+
 ```typescript
 import { ZyfaiSDK } from "@zyfai/sdk";
 import { useState } from "react";
 
 function SafeDeployment() {
+  // Demo only — this value ends up in the client bundle.
   const [sdk] = useState(() => new ZyfaiSDK(process.env.ZYFAI_API_KEY!));
 
   const [userAddress, setUserAddress] = useState<string>("");
@@ -1395,8 +1613,8 @@ try {
 
 ## Best Practices
 
-1. **Store API Keys Securely**: Never commit API keys to version control
-2. **Use Environment Variables**: Store keys in `.env` files
+1. **Store API Keys Securely**: Never commit API keys to version control. Do not ship the key in a frontend bundle or a mobile binary; proxy from your backend. See the note on the React example above.
+2. **Use Environment Variables**: Store keys in `.env` files on the server, not in a `NEXT_PUBLIC_` / client env var
 3. **Check Deployment Status**: Always check if Safe is already deployed before deploying
 4. **Handle Errors Gracefully**: Implement proper error handling for all SDK methods
 5. **Validate Chain IDs**: Ensure you're using supported chains (Ethereum Mainnet, Base, Arbitrum)
@@ -1455,7 +1673,7 @@ If `withdrawFunds` returns without a `txHash`, the withdrawal is being processed
 
 ### Data API CORS Errors
 
-Some Data API endpoints may require server-side CORS configuration. If you see CORS errors for endpoints like `onchain-earnings`, `calculate-onchain-earnings`, or `opportunities`, contact Zyfai support to ensure your origin is whitelisted.
+CORS is enforced by the browser. A native app or a server-side proxy does not need an origin on the whitelist, and the proxy's own URL is not one. If a web page calls `api.zyf.ai` or `defiapi.zyf.ai` directly and you see CORS errors (for example on `onchain-earnings`, `calculate-onchain-earnings`, or `opportunities`), contact Zyfai support with the **page** origin, such as `https://app.example.com`.
 
 ## Integration testing
 
@@ -1481,6 +1699,7 @@ Vitest loads `.env.test` automatically (`vitest.config.ts`).
 | `LOCAL_SDK_API_KEYS_ADMIN_API_KEY` | Admin key for `POST /admin/sdk-api-keys` when `ZYFAI_ENV=local` |
 | `STAGING_SDK_API_KEYS_ADMIN_API_KEY` | Same when `ZYFAI_ENV=staging` |
 | `PRODUCTION_SDK_API_KEYS_ADMIN_API_KEY` | Same when `ZYFAI_ENV=production` |
+| `NESTED_SAFE_ADDRESS` | Optional parent Safe for `nested-safe-deposit`. Threshold 1 on Base, `PRIVATE_KEY` is an owner, at least 0.1 USDC on the Safe. Omit to skip that suite. |
 
 `ZYFAI_ENV` selects the API stack and which `*_ZYFAI_API_KEY` is passed to `integrationSdkConfig()`.
 
@@ -1511,6 +1730,7 @@ Each suite uses `describeIntegrationSuite()` from `utils.ts` with `spendProfile`
 | Read-only (e.g. `get-protocols`) | local, staging, production | `{ spendProfile: "readonly" }` |
 | Fresh funded user (`setupFreshFundedUser`) | local, staging | `{ spendProfile: "spends_funds", credentialGate: "fresh_user" }` — **0.1 USDC** per run |
 | Persistent wallet (`PRIVATE_KEY` EOA) | local, staging | `{ spendProfile: "spends_funds" }` (default `credentialGate: "persistent_wallet"`) |
+| Nested Safe deposit (`NESTED_SAFE_ADDRESS`) | local, staging | `{ spendProfile: "spends_funds", additionalSkipReason: skipNestedSafeAddressReason }` — **0.1 USDC** from the parent Safe, then withdrawn back to that Safe. `sendDeposit` polls Safe Transaction Service for up to 20 minutes. |
 
 Release prep on **staging**: run one file via workspace skill **[backend-smoke](../.cursor/skills/backend-smoke/SKILL.md)** (e.g. `deposit-withdraw` or `send-deposit-wait-credit` for wallet pool / handover). After prod deploy, use **`get-protocols`** (or another `readonly` suite) only.
 
@@ -1611,7 +1831,7 @@ When a feature spans `zyfai-sdk`, `zyfai-api`, and optionally `predeployment-ser
 
 Contributions are welcome! Please open an issue or submit a pull request.
 
-PRs with user-facing SDK changes need a [changeset](docs/RELEASING.md) (`npm run changeset`).
+Every PR into `main` needs a new [changeset](docs/RELEASING.md) for `@zyfai/sdk` (`npm run changeset`).
 
 ## License
 

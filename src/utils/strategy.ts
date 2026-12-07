@@ -1,3 +1,4 @@
+import { ASSET_CONFIGS } from "../config/chains";
 import { staleBalances, type SupportedAsset } from "../types";
 
 export type PublicStrategy = "conservative" | "aggressive" | "yieldmaxxing";
@@ -9,7 +10,10 @@ export type InternalStrategy =
 const PUBLIC_STRATEGIES = `"conservative", "aggressive" or "yieldmaxxing"`;
 
 /** Shared in error messages so the supported list is stated in one place. */
-export const SUPPORTED_ASSETS = `"USDC", "WETH", "EURC" or "NVDAc"`;
+export const SUPPORTED_ASSETS = Object.entries(ASSET_CONFIGS)
+  .filter(([, config]) => config?.enabled === true)
+  .map(([symbol]) => `"${symbol}"`)
+  .join(", ");
 
 export function toInternalStrategy(
   publicStrategy: PublicStrategy
@@ -21,6 +25,24 @@ export function toInternalStrategy(
       return "degen_strategy";
     case "yieldmaxxing":
       return "async_strategy";
+    default:
+      throw new Error(
+        `Invalid public strategy: ${publicStrategy}. Must be ${PUBLIC_STRATEGIES}.`
+      );
+  }
+}
+
+/** Short form the data API expects on rebalance-info (`safe`, `degen`, `async`). */
+export function toDataStrategy(
+  publicStrategy: PublicStrategy
+): "safe" | "degen" | "async" {
+  switch (publicStrategy) {
+    case "conservative":
+      return "safe";
+    case "aggressive":
+      return "degen";
+    case "yieldmaxxing":
+      return "async";
     default:
       throw new Error(
         `Invalid public strategy: ${publicStrategy}. Must be ${PUBLIC_STRATEGIES}.`
@@ -72,6 +94,22 @@ export function isValidPublicStrategy(
   );
 }
 
+/**
+ * Conservative, aggressive, and yieldmaxxing include vaults added after the
+ * selection. An explicit strategy always opts in. A first profile with no
+ * chains and no protocols uses the conservative default and opts in too.
+ * Recomputing or resuming an account that already has a profile leaves the
+ * stored flag alone.
+ */
+export function shouldDefaultAutoSelectNewVaults(input: {
+  requestedStrategy: PublicStrategy | undefined;
+  hasChains: boolean;
+  hasProtocols: boolean;
+}): boolean {
+  if (input.requestedStrategy !== undefined) return true;
+  return !input.hasChains && !input.hasProtocols;
+}
+
 export function convertStrategyToPublic<T extends { strategy?: string }>(
   obj: T
 ): T {
@@ -121,23 +159,32 @@ export function removeUnusedFields(obj: any): any {
   return result;
 }
 
+export type InternalAssetType =
+  | "usdc"
+  | "eth"
+  | "eurc"
+  | "usdt"
+  | "pyusd"
+  | "nvdac"
+  | "wbtc";
+
 export function convertAssetInternally(
-  asset: SupportedAsset
-): "usdc" | "eth" | "eurc" | "nvdac" {
-  if (asset === "USDC") {
-    return "usdc";
-  }
-  if (asset === "WETH") {
-    return "eth";
-  }
-  if (asset === "EURC") {
-    return "eurc";
-  }
-  if (asset === "NVDAc") {
-    return "nvdac";
+  asset: SupportedAsset,
+): InternalAssetType {
+  const assetType = ASSET_CONFIGS[asset]?.assetType;
+  if (
+    assetType === "usdc" ||
+    assetType === "eth" ||
+    assetType === "eurc" ||
+    assetType === "usdt" ||
+    assetType === "pyusd" ||
+    assetType === "nvdac" ||
+    assetType === "wbtc"
+  ) {
+    return assetType;
   }
   throw new Error(
-    `Invalid asset: ${asset}. Must be ${SUPPORTED_ASSETS}.`
+    `Invalid asset: ${asset}. Must be one of: ${SUPPORTED_ASSETS}.`,
   );
 }
 

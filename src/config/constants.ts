@@ -31,7 +31,7 @@ export type DailyApyHistoryPeriod = `${AllowedHistoryDays}D`;
  *
  * Current configuration:
  * - Mainnet USDC/EURC: 10,000 units; Base/Arbitrum USDC/EURC: 10 units
- * - WETH and NVDAc: quoted in USD, see `MIN_PORTFOLIO_USD`
+ * - WETH, NVDAc and WBTC: quoted in USD, see `MIN_PORTFOLIO_USD`
  */
 export const MIN_PORTFOLIO_BALANCE: Partial<
   Record<SupportedChainId, Record<string, bigint>>
@@ -39,6 +39,8 @@ export const MIN_PORTFOLIO_BALANCE: Partial<
   1: {
     USDC: 10000n * 10n ** 6n, // 10,000 USDC (6 decimals)
     EURC: 10000n * 10n ** 6n, // 10,000 EURC (6 decimals)
+    USDT: 10000n * 10n ** 6n, // 10,000 USDT (6 decimals)
+    PYUSD: 10000n * 10n ** 6n, // 10,000 PYUSD (6 decimals)
   },
   8453: {
     USDC: 10n * 10n ** 6n, // 10 USDC (6 decimals)
@@ -60,9 +62,9 @@ export const MIN_PORTFOLIO_BALANCE: Partial<
 export const MIN_PORTFOLIO_USD: Partial<
   Record<SupportedChainId, Record<string, bigint>>
 > = {
-  1: { WETH: 10000n },
+  1: { WETH: 10000n, WBTC: 10000n },
   8453: { WETH: 10n, NVDAc: 10n },
-  42161: { WETH: 10n },
+  42161: { WETH: 10n, WBTC: 10n },
 };
 
 /**
@@ -95,6 +97,58 @@ export const getDepositCreditIntervalMs = (
 export const getDepositCreditTimeoutMs = (
   chainId: SupportedChainId,
 ): number => DEPOSIT_CREDIT_TIMEOUT_MS[chainId];
+
+/** Poll interval for deposit position and short withdraw settlement (ms). */
+export const USER_OP_LIFECYCLE_INTERVAL_MS: Record<SupportedChainId, number> = {
+  1: 4_000,
+  8453: 1_000,
+  42161: 1_000,
+};
+
+/** Timeout for deposit position and short withdraw settlement (ms). */
+export const USER_OP_LIFECYCLE_TIMEOUT_MS: Record<SupportedChainId, number> = {
+  1: 180_000,
+  8453: 90_000,
+  42161: 90_000,
+};
+
+export const ASYNC_WITHDRAW_COOLDOWN_POLL_INTERVAL_MS = 60_000;
+
+export const ASYNC_WITHDRAW_CLAIM_GRACE_MS = 6 * 60 * 60 * 1_000;
+
+export const getUserOpLifecycleIntervalMs = (
+  chainId: SupportedChainId,
+): number => USER_OP_LIFECYCLE_INTERVAL_MS[chainId];
+
+export const getUserOpLifecycleTimeoutMs = (
+  chainId: SupportedChainId,
+): number => USER_OP_LIFECYCLE_TIMEOUT_MS[chainId];
+
+export type WithdrawCompleteDeadlineOptions = {
+  explicitTimeoutMs?: number;
+  graceMs: number;
+  fallbackMs: number;
+};
+
+/** Absolute poll deadline for long async withdraw completion (ms since epoch). */
+export function nextWithdrawCompleteDeadline(
+  startedAt: number,
+  previousDeadline: number | undefined,
+  estimatedClaimAt: string | null | undefined,
+  options: WithdrawCompleteDeadlineOptions,
+): number {
+  if (options.explicitTimeoutMs != null) {
+    return startedAt + options.explicitTimeoutMs;
+  }
+  let deadline = previousDeadline ?? startedAt + options.fallbackMs;
+  if (estimatedClaimAt) {
+    const claimAt = Date.parse(estimatedClaimAt);
+    if (!Number.isNaN(claimAt)) {
+      deadline = Math.max(deadline, claimAt + options.graceMs);
+    }
+  }
+  return deadline;
+}
 
 /** Poll interval for `waitForAgentDepositIntent` (ms). */
 export const AGENT_DEPOSIT_INTENT_INTERVAL_MS = 1_500;

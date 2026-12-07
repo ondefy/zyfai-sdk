@@ -9,9 +9,12 @@
  * Integration checklist:
  * 1. Construct {@link ZyfaiSDK} with your partner API key.
  * 2. {@link ZyfaiSDK.connectAccount} (SIWE) for user-scoped execution calls.
- * 3. {@link ZyfaiSDK.sendDeposit} then {@link ZyfaiSDK.waitForDepositCredit} for funding.
+ * 3. {@link ZyfaiSDK.sendDeposit} then {@link ZyfaiSDK.waitForDepositPosition} for funding.
+ *    For Safe treasuries, use direct collateral deposits with onSafeProposal and
+ *    {@link ZyfaiSDK.resumeNestedSafeDeposit} for exact proposal recovery.
  *
- * Pass the user's **EOA** as `userAddress` on execution methods, never the Safe.
+ * Pass the authenticated address returned by connectAccount: an EOA or the parent Safe.
+ * Do not pass the Zyfai child Safe in place of its owner.
  * Deposit amounts use **least units** (USDC/EURC: 6 decimals, WETH: 18).
  *
  * Secondary exports: {@link createBankrProvider}, chain helpers, environment URL
@@ -25,6 +28,9 @@
 
 /** Main SDK class — execution and analytics methods. */
 export { ZyfaiSDK } from "./core/ZyfaiSDK";
+
+export { buildV1ChainSessions, serializeV1ChainSessions, parseV1ChainSessions, hashV1SessionEnable, type V1ChainSessions, type V1SessionEnableInput } from "./utils/session-verification";
+export { ENTRY_POINT_V07_ADDRESS, parseUserOperationJson, hashUserOperationV07, decodeUserOperationCalls, type VerifiableUserOperation, type DecodedUserOperationCall } from "./utils/userop-verification";
 
 /** EIP-1193 provider adapter for Bankr Agent API signing. */
 export {
@@ -43,6 +49,30 @@ export {
   type SupportedChainId,
   type ChainConfig,
 } from "./config/chains";
+
+export { getManagedAssets } from "./config/managed-assets";
+
+export {
+  deriveNestedSafeOnboardingStep,
+  buildNestedSafeOnboardingStatus,
+  portfolioHasWithdrawableBalance,
+  type NestedSafeOnboardingFlags,
+} from "./utils/nested-safe-onboarding";
+
+/** Direct transfer, same-chain ETH wrap, or Relay swap. */
+export {
+  resolveDepositRoute,
+  type DepositRoute,
+  type DepositRouteInput,
+} from "./deposits/deposit-route";
+
+/** Relay funding-order slippage (basis points). */
+export {
+  DEFAULT_RELAY_SLIPPAGE_BPS,
+  MAX_RELAY_SLIPPAGE_BPS,
+  RELAY_SLIPPAGE_PRESETS_BPS,
+  resolveRelaySlippageBps,
+} from "./deposits/relay-slippage";
 
 /** Shared constants (history windows, deposit polling defaults). */
 export {
@@ -82,6 +112,8 @@ export type {
   Hex,
   Strategy,
   SupportedAsset,
+  VolumeAssetType,
+  HistoryAssetType,
 
   // Core Response Types
   DeploySafeResponse,
@@ -90,10 +122,27 @@ export type {
   ProtocolsResponse,
   PortfolioResponse,
   DepositResponse,
+  FirstPermitDepositStatus,
+  SendDepositParams,
+  NestedSafeDepositReference,
+  SwapDepositParams,
+  SwapDepositQuote,
+  SwapDepositOrder,
   LogDepositResponse,
+  RzfiClaimResponse,
+  RzfiClaimTransaction,
+  BaseMerklCampaignId,
+  MerklCampaign,
   DepositLifecycleResponse,
   DepositLifecycleStatus,
+  DepositPositionOutcome,
   WaitForDepositCreditOptions,
+  WaitForDepositPositionOptions,
+  WaitForWithdrawSettlementOptions,
+  WaitForWithdrawCompleteOptions,
+  WithdrawLifecycleResponse,
+  WithdrawLifecycleStatus,
+  WithdrawAsyncLeg,
   WithdrawResponse,
   AddWalletToSdkResponse,
   UpdateUserProfileRequest,
@@ -174,6 +223,7 @@ export type {
   CustomizationConfig,
   CustomizeBatchRequest,
   CustomizeBatchResponse,
+  GetAvailablePoolsOptions,
   GetPoolsResponse,
   GetSelectedPoolsResponse,
 
@@ -187,6 +237,9 @@ export type {
   PortfolioByChain,
   PortfolioDetailed,
   PortfolioDetailedResponse,
+  NestedSafeOnboardingStep,
+  NestedSafeOnboardingStatus,
+  NestedSafeOnboardingStatusResponse,
   AsyncWithdrawal,
   AsyncWithdrawalStatus,
   staleBalances,

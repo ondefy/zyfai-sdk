@@ -1,6 +1,6 @@
 {
   "name": "@zyfai/sdk",
-  "version": "0.5.0",
+  "version": "1.10.2",
   "description": "TypeScript SDK for self-custodial Zyfai yield agents: discover DeFi opportunities and manage deposits, withdrawals, positions, and strategies across Ethereum, Base, and Arbitrum",
   "main": "dist/index.js",
   "module": "dist/index.mjs",
@@ -29,12 +29,14 @@
     "typecheck": "tsc -p tsconfig.typecheck.json --noEmit",
     "test": "vitest run",
     "test:unit": "vitest run --exclude '**/integration/**'",
+    "test:release": "node --test .github/scripts/release.test.mjs",
     "test:integration": "sh -c 'if [ -n \"$1\" ]; then vitest run src/integration/$1.integration.test.ts --fileParallelism=false; else vitest run src/integration --fileParallelism=false; fi' --",
     "check": "npm run typecheck && npm run test:unit && npm run build",
     "changeset": "changeset",
     "version-packages": "changeset version",
-    "release": "npm run check && npm publish",
+    "release": "changeset publish",
     "prepublishOnly": "npm run build",
+    "prepare": "npm run build",
     "docs": "typedoc",
     "docs:watch": "typedoc --watch",
     "docs:json": "typedoc --json docs/api.json",
@@ -74,6 +76,7 @@
     "node": ">=18.0.0"
   },
   "dependencies": {
+    "@relayprotocol/relay-sdk": "^8.0.4",
     "@rhinestone/module-sdk": "^0.2.10",
     "axios": "^1.6.0",
     "permissionless": "^0.2.38",

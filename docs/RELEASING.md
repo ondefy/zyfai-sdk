@@ -1,76 +1,65 @@
 # Releasing @zyfai/sdk
 
-This package uses [Changesets](https://github.com/changesets/changesets) for versioning and changelogs.
+Changesets collect release notes on `main`. Merging a promotion PR into `release` automatically versions, validates, commits, and publishes the accumulated changes. There is no second versioning PR.
 
 ## Contributor flow
 
-When your PR includes user-facing SDK changes:
+Every PR targeting `main` must add a **new, non-empty changeset for `@zyfai/sdk`**, including docs, examples, tests, and CI work:
 
 ```bash
 npm run changeset
 ```
 
-- **patch** — bug fixes
-- **minor** — new features (non-breaking)
-- **major** — breaking changes
+- **patch**: bug fixes or maintenance
+- **minor**: backwards-compatible features
+- **major**: breaking changes
 
-Commit the generated file in `.changeset/` with your PR.
+Describe the actual change and commit `.changeset/<unique-name>.md` on the feature branch with the implementation. Empty changesets, changesets without an SDK bump, and edits to an existing changeset do not satisfy CI. Do not manually bump versions or run `version-packages` on `main`.
 
-See also [`.changeset/README.md`](../.changeset/README.md).
+The `CI / check` job enforces this for PRs into `main`; make it a required status check in the branch rules to block merges when it fails. Promotion PRs targeting `release` do not need an additional changeset.
 
-## Publishing (maintainers)
+## One-time setup
 
-1. Merge accumulated changesets to `main` as usual.
-2. Open a **release** PR (`main` → `release`, or your release branch workflow) and complete release review.
-3. On merge to `release`, [`.github/workflows/release.yml`](../.github/workflows/release.yml) runs:
-   - `npm run version-packages` (bumps `package.json`, updates `CHANGELOG.md`, consumes `.changeset/*.md`)
-   - `npm run check`
-   - `npm publish`
-   - pushes the `chore: release` commit back to `release`
+1. Add the repository Actions secret **`NPM_TOKEN`**. Use an npm granular access token with read/write **publish** access to `@zyfai/sdk` and bypass 2FA enabled for non-interactive publishing. A read-only or stage-only token cannot publish automatically. Rotate it before expiry.
+2. The workflow uses the built-in `GITHUB_TOKEN` with `contents: write` to commit version files and push tags. Branch rules on `release` must allow these workflow writes.
+3. Keep the existing `release` branch. Merge this automation into `main`, then promote it along with pending SDK changes.
 
-If there are no pending changesets, the workflow exits without publishing.
+As of December 2026, [npm documents that direct publishing with granular access tokens ends in January 2027](https://docs.npmjs.com/about-access-tokens/#direct-publishing-is-being-deprecated). This workflow implements the requested token flow. Before that deadline, migrate authentication to npm trusted publishing to retain automatic publication, or adopt staged publishing with maintainer approval.
 
-Merge `release` back into `main` after a successful publish so version and changelog stay aligned on both branches.
+## Publishing
 
-### GitHub setup
+1. Open a PR from `main` into `release` and review the accumulated changes.
+2. Merge it with **Create a merge commit**. Do not squash or rebase promotion PRs.
+3. The `Release` workflow checks out the latest `release` tip, runs `npm ci`, then `npm run version-packages` (`changeset version`). Changesets combines the pending entries into one SDK version bump at the highest requested level, writes `CHANGELOG.md`, and deletes the consumed changesets. The workflow also updates the npm lockfile version.
+4. It runs `npm run check`, commits the generated files on `release`, and pushes that commit **before** publishing. A rejected push stops publication.
+5. It runs `npm run release` (`changeset publish`) with `NPM_TOKEN`, then pushes the version tag. The public package uses npm's default `latest` dist-tag.
 
-Create these before the first automated release:
+Closing an unmerged PR, merging into `main`, and direct pushes do not publish. The bot's release commit does not trigger another release. Releases share one concurrency group and running releases are never cancelled. Closely spaced promotions can be combined into one batch; queued runs check out the current tip and do not bump a batch twice.
 
-| Item | Purpose |
-| --- | --- |
-| `NPM_TOKEN` (Actions secret) | npm automation token with publish access to `@zyfai/sdk` (scoped to the `@zyfai` org/package) |
-| Workflow permissions | **Settings → Actions → General → Workflow permissions**: allow **Read and write** for `GITHUB_TOKEN` so the release job can push the `chore: release` commit to `release` |
+### Branch history
 
-Add `NPM_TOKEN` under **Settings → Secrets and variables → Actions**. Use an [npm granular access token](https://docs.npmjs.com/creating-and-viewing-access-tokens) or classic automation token; do not commit it.
+Version commits and consumed changesets live on `release`; `main` remains the development branch. Preserve merge history on promotions: subsequent merges keep the version updates and changeset deletions already made on `release`, even though those files are still present on `main`. Squashing or rebasing loses that ancestry and can replay old changesets. The publishing workflow rejects a promotion whose original head is not an ancestor of `release`.
 
-Manual release: **Actions → Release → Run workflow** and select branch **`release`**. The job only runs on `release`; runs started from other branches are skipped.
+If a later promotion conflicts in `package.json`, `package-lock.json`, or `CHANGELOG.md`, retain the released version/history while applying the new dependency or metadata changes. Do not reset the release version to the older development version.
 
-The release workflow only publishes from `release` (push or manual dispatch on that branch).
+## Retrying a failed release
 
-### Manual fallback
+Use **Actions → Release → Run workflow → release**, or rerun the failed workflow after fixing its cause. Manual runs on other branches skip the publishing job.
 
-```bash
-git checkout release
-git pull
-npm ci
-npm run version-packages
-npm run check
-git add package.json CHANGELOG.md
-git commit -m "chore: release"
-npm publish
-git push origin release
-```
-
-Requirements for local publish:
-
-- npm account with publish access to `@zyfai/sdk`
-- Be logged in locally (`npm login`) or have a valid auth token in `~/.npmrc`
+- A failure before the version commit leaves changesets available for the retry.
+- A failure after that commit reuses the saved version. With no pending changesets, versioning is a no-op; `changeset publish` skips versions already on npm. This prevents a second version bump when retrying a failed publish.
+- A failure pushing the tag after a successful publish is recoverable: the retry recreates the missing tag without publishing another version.
+- If another promotion advances `release` before the version commit can be pushed, the push fails before publication. The next run includes all pending changes from the current branch tip.
 
 ## Local verification
 
 ```bash
-npm run changeset
-npm run version-packages   # on a test branch only
-npm publish --dry-run
 npm run check
+npm run test:release
+# On a disposable branch only:
+npm run version-packages
+npm version "$(node -p 'require("./package.json").version')" --no-git-tag-version --ignore-scripts --allow-same-version
+npm publish --dry-run
 ```
+
+The local release tests use disposable git repositories and the installed Changesets CLI; they never publish to npm.

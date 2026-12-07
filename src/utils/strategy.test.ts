@@ -1,11 +1,33 @@
 import { describe, expect, it } from "vitest";
+import { getManagedAssets } from "../config/managed-assets";
 import {
+  convertAssetInternally,
   convertStrategyToPublic,
   isValidPublicStrategy,
+  shouldDefaultAutoSelectNewVaults,
+  toDataStrategy,
   toInternalStrategy,
   toPublicStrategy,
   toPublicStrategyOrUndefined,
 } from "./strategy";
+
+describe("convertAssetInternally", () => {
+  it("maps every managed asset to its backend assetType key", () => {
+    expect(convertAssetInternally("USDC")).toBe("usdc");
+    expect(convertAssetInternally("WETH")).toBe("eth");
+    expect(convertAssetInternally("EURC")).toBe("eurc");
+    expect(convertAssetInternally("USDT")).toBe("usdt");
+    expect(convertAssetInternally("PYUSD")).toBe("pyusd");
+    expect(convertAssetInternally("NVDAc")).toBe("nvdac");
+    expect(convertAssetInternally("WBTC")).toBe("wbtc");
+  });
+
+  it("does not throw for any symbol returned by getManagedAssets", () => {
+    for (const asset of getManagedAssets()) {
+      expect(() => convertAssetInternally(asset)).not.toThrow();
+    }
+  });
+});
 
 describe("toInternalStrategy", () => {
   it("maps every public strategy to its backend value", () => {
@@ -16,6 +38,14 @@ describe("toInternalStrategy", () => {
 
   it("rejects an unknown strategy", () => {
     expect(() => toInternalStrategy("degen" as never)).toThrow(/yieldmaxxing/);
+  });
+});
+
+describe("toDataStrategy", () => {
+  it("maps yieldmaxxing to async, not degen", () => {
+    expect(toDataStrategy("conservative")).toBe("safe");
+    expect(toDataStrategy("aggressive")).toBe("degen");
+    expect(toDataStrategy("yieldmaxxing")).toBe("async");
   });
 });
 
@@ -74,5 +104,58 @@ describe("toPublicStrategyOrUndefined", () => {
     const publicStrategy = toPublicStrategyOrUndefined("async_strategy");
     expect(isValidPublicStrategy(publicStrategy ?? "")).toBe(true);
     expect(toInternalStrategy(publicStrategy!)).toBe("async_strategy");
+  });
+});
+
+describe("shouldDefaultAutoSelectNewVaults", () => {
+  it("opts in when a strategy is chosen, including conservative", () => {
+    expect(
+      shouldDefaultAutoSelectNewVaults({
+        requestedStrategy: "conservative",
+        hasChains: true,
+        hasProtocols: true,
+      }),
+    ).toBe(true);
+    expect(
+      shouldDefaultAutoSelectNewVaults({
+        requestedStrategy: "aggressive",
+        hasChains: false,
+        hasProtocols: false,
+      }),
+    ).toBe(true);
+    expect(
+      shouldDefaultAutoSelectNewVaults({
+        requestedStrategy: "yieldmaxxing",
+        hasChains: true,
+        hasProtocols: false,
+      }),
+    ).toBe(true);
+  });
+
+  it("opts in on a first profile that has not chosen a strategy yet", () => {
+    expect(
+      shouldDefaultAutoSelectNewVaults({
+        requestedStrategy: undefined,
+        hasChains: false,
+        hasProtocols: false,
+      }),
+    ).toBe(true);
+  });
+
+  it("leaves an existing profile alone when no strategy is requested", () => {
+    expect(
+      shouldDefaultAutoSelectNewVaults({
+        requestedStrategy: undefined,
+        hasChains: true,
+        hasProtocols: false,
+      }),
+    ).toBe(false);
+    expect(
+      shouldDefaultAutoSelectNewVaults({
+        requestedStrategy: undefined,
+        hasChains: true,
+        hasProtocols: true,
+      }),
+    ).toBe(false);
   });
 });

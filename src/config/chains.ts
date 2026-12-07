@@ -33,7 +33,7 @@ export const ASSET_CONFIGS: Readonly<Record<string, any>> = {
     displayName: 'USDC',
     icon: '/ai-dashboard/usdc-token.png',
     decimals: 6,
-    tokenSymbols: ['USDC', 'USDC.e', 'USDT', 'USDT0'],
+    tokenSymbols: ['USDC', 'USDC.e', 'USDT0'],
     tokenSymbolsByChainId: {
       1: 'USDC',
       8453: 'USDC',
@@ -92,6 +92,38 @@ export const ASSET_CONFIGS: Readonly<Record<string, any>> = {
     },
     enabled: true,
   },
+  USDT: {
+    symbol: 'USDT',
+    assetType: 'usdt',
+    displayName: 'USDT',
+    icon: 'https://etherscan.io/token/images/tethernew_32.svg',
+    decimals: 6,
+    tokenSymbols: ['USDT'],
+    tokenSymbolsByChainId: {
+      1: 'USDT',
+      42161: 'USDT',
+    },
+    addresses: {
+      1: '0xdAC17F958D2ee523a2206206994597C13D831ec7',
+      42161: '0xFd086bC7CD5C481DCC9C85ebE478A1C0b69FCbb9',
+    },
+    enabled: true,
+  },
+  PYUSD: {
+    symbol: 'PYUSD',
+    assetType: 'pyusd',
+    displayName: 'PYUSD',
+    icon: 'https://etherscan.io/token/images/PYUSD_32.png',
+    decimals: 6,
+    tokenSymbols: ['PYUSD'],
+    tokenSymbolsByChainId: {
+      1: 'PYUSD',
+    },
+    addresses: {
+      1: '0x6c3ea9036406852006290770BEdFcAbA0e23A0e8',
+    },
+    enabled: true,
+  },
   // Coinbase B20 tokenized NVIDIA equity. Base only, and only reachable through
   // protocols with delayed withdrawals — see the `yieldmaxxing` strategy.
   NVDAc: {
@@ -107,6 +139,26 @@ export const ASSET_CONFIGS: Readonly<Record<string, any>> = {
     },
     addresses: {
       8453: '0xb20000000000000000000078ee7ce2fE4908108C', // Base
+    },
+    enabled: true,
+  },
+  // Wrapped Bitcoin. 8 decimals; volatile, so its minimum is quoted in USD.
+  // cbBTC on Base is a separate asset and is not aliased here.
+  WBTC: {
+    symbol: 'WBTC',
+    assetType: 'wbtc',
+    displayName: 'WBTC',
+    icon: 'https://etherscan.io/token/images/wbtc_28.png',
+    decimals: 8,
+    priceTokenSymbol: 'wbtc',
+    tokenSymbols: ['WBTC'],
+    tokenSymbolsByChainId: {
+      1: 'WBTC',
+      42161: 'WBTC',
+    },
+    addresses: {
+      1: '0x2260FAC5E5542a773Aa44fBCfeDf7C193bc2C599', // Ethereum
+      42161: '0x2f2a2543B76A4166549F7aaB2e75Bef0aefC5B0f', // Arbitrum
     },
     enabled: true,
   },

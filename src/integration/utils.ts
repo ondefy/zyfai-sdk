@@ -1,15 +1,22 @@
 import { describe } from "vitest";
 import type { Address, Chain, Hex } from "viem";
-import { createPublicClient, createWalletClient, http } from "viem";
+import {
+  createPublicClient,
+  createWalletClient,
+  getAddress,
+  http,
+  isAddress,
+} from "viem";
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
 import { ERC20_ABI } from "../config/abis";
+import { createSafeOwnerProvider } from "../providers/safe-owner";
 import {
   type BackendEnvironment,
   getDataApiBaseUrl,
   getExecutionApiBaseUrl,
 } from "../config/endpoints";
 import type { SupportedChainId } from "../config/chains";
-import type { SDKConfig } from "../types";
+import type { HistoryEntry, SDKConfig } from "../types";
 
 const PRIVATE_KEY_RE = /^0x[a-fA-F0-9]{64}$/;
 
@@ -350,6 +357,8 @@ export type IntegrationSuiteOptions = {
    * `fresh_user` — master `PRIVATE_KEY` funds an ephemeral EOA + admin SDK key mint.
    */
   credentialGate?: IntegrationCredentialGate;
+  /** Extra skip after credentials and the production spend guard. */
+  additionalSkipReason?: () => string | undefined;
   timeout?: number;
 };
 
@@ -371,10 +380,11 @@ export function describeIntegrationSuite(
   defineTests: () => void,
 ): void {
   const gate = options.credentialGate ?? "persistent_wallet";
-  const skipReason = skipIntegrationSuiteReason(
-    options.spendProfile,
-    integrationCredentialSkipReason(gate),
-  );
+  const skipReason =
+    skipIntegrationSuiteReason(
+      options.spendProfile,
+      integrationCredentialSkipReason(gate),
+    ) ?? options.additionalSkipReason?.();
   warnIfIntegrationSkipped(skipReason, suiteId);
 
   const runner = describe.skipIf(skipReason !== undefined);
@@ -482,6 +492,245 @@ export function logIntegrationEvidence(
     .map(([label, url]) => `${label}: ${url}`)
     .join("\n");
   console.log(`[integration] ${suiteId} links\n${linkLines}`);
+}
+
+const RELAY_NATIVE_CURRENCY = "0x0000000000000000000000000000000000000000";
+
+export type RelayQuoteDestination = {
+  destinationAsset: string;
+  destinationChainId: number;
+};
+
+export type RelayFundingBalanceToken = {
+  chainId: number;
+  symbol: string;
+  contractAddress: string | null;
+  balance: { raw: string; decimals: number };
+};
+
+export type RelayQuoteSpend = {
+  originChainId: number;
+  originCurrency: string;
+  originAmount: string;
+  symbol: string;
+  destinationAsset: string;
+  destinationChainId: number;
+};
+
+/**
+ * Session client after `connectAccount`.
+ * Relay funding routes are dashboard calls, not public SDK methods.
+ * This reuses the SIWE session and does not read the bearer token.
+ */
+export function integrationExecutionClient(sdk: object): {
+  get<T>(
+    url: string,
+    config?: { params?: Record<string, string>; timeout?: number },
+  ): Promise<T>;
+  post<T>(
+    url: string,
+    data?: unknown,
+    config?: { timeout?: number },
+  ): Promise<T>;
+} {
+  const client = (
+    sdk as {
+      httpClient?: {
+        hasAuthToken?: () => boolean;
+        get<T>(
+          url: string,
+          config?: { params?: Record<string, string>; timeout?: number },
+        ): Promise<T>;
+        post<T>(
+          url: string,
+          data?: unknown,
+          config?: { timeout?: number },
+        ): Promise<T>;
+      };
+    }
+  ).httpClient;
+  if (!client?.hasAuthToken?.()) {
+    throw new Error(
+      "connectAccount() did not establish a user session for execution API calls",
+    );
+  }
+  return client;
+}
+
+function cappedRelayOriginAmount(raw: string, decimals: number): string | null {
+  let balance: bigint;
+  try {
+    balance = BigInt(raw);
+  } catch {
+    return null;
+  }
+  if (balance <= 0n || decimals < 0 || decimals > 36) {
+    return null;
+  }
+  const unit = 10n ** BigInt(decimals);
+  const target =
+    decimals <= 6 ? unit : decimals <= 8 ? unit / 100_000n : unit / 1_000n;
+  if (target <= 0n || balance < target) {
+    return null;
+  }
+  return target.toString();
+}
+
+/**
+ * Pick a Zerion position that is not already the buy asset on the deposit chain.
+ * Prefers USDC. Spend is capped at 1 stable, 0.00001 of an 8-decimal asset, or 0.001 of an 18-decimal asset.
+ */
+export function selectRelayQuoteSpend(
+  tokens: readonly RelayFundingBalanceToken[],
+  destinations: readonly RelayQuoteDestination[],
+): RelayQuoteSpend | null {
+  const ranked = [...tokens].sort((a, b) => {
+    const rank = (symbol: string) => (symbol.toUpperCase() === "USDC" ? 0 : 1);
+    return rank(a.symbol) - rank(b.symbol);
+  });
+
+  for (const destination of destinations) {
+    for (const token of ranked) {
+      const sameAsset =
+        token.symbol.toUpperCase() ===
+        destination.destinationAsset.toUpperCase();
+      if (sameAsset && token.chainId === destination.destinationChainId) {
+        continue;
+      }
+      const originAmount = cappedRelayOriginAmount(
+        token.balance.raw,
+        token.balance.decimals,
+      );
+      if (!originAmount) {
+        continue;
+      }
+      return {
+        originChainId: token.chainId,
+        originCurrency: token.contractAddress ?? RELAY_NATIVE_CURRENCY,
+        originAmount,
+        symbol: token.symbol,
+        destinationAsset: destination.destinationAsset,
+        destinationChainId: destination.destinationChainId,
+      };
+    }
+  }
+  return null;
+}
+
+export type CustomizationCatalogPool = {
+  chainId: string;
+  token: string;
+  name: string;
+  status?: string;
+};
+
+/**
+ * Flattens `GET /customization/pools` (chain, then token, then pool rows).
+ * A missing `status` means the response omitted it.
+ */
+export function flattenCustomizationCatalog(
+  catalog: unknown,
+): CustomizationCatalogPool[] {
+  if (!catalog || typeof catalog !== "object" || Array.isArray(catalog)) {
+    return [];
+  }
+  const pools: CustomizationCatalogPool[] = [];
+  for (const [chainId, tokens] of Object.entries(
+    catalog as Record<string, unknown>,
+  )) {
+    if (!tokens || typeof tokens !== "object" || Array.isArray(tokens)) {
+      continue;
+    }
+    for (const [token, entry] of Object.entries(
+      tokens as Record<string, unknown>,
+    )) {
+      if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+        continue;
+      }
+      const rows = (entry as { pools?: unknown }).pools;
+      if (!Array.isArray(rows)) continue;
+      for (const row of rows) {
+        if (!row || typeof row !== "object" || Array.isArray(row)) continue;
+        const name = (row as { name?: unknown }).name;
+        if (typeof name !== "string" || name.length === 0) continue;
+        const status = (row as { info?: { status?: unknown } }).info?.status;
+        pools.push({
+          chainId,
+          token,
+          name,
+          ...(typeof status === "string" ? { status } : {}),
+        });
+      }
+    }
+  }
+  return pools;
+}
+
+export function customizationCatalogPoolKey(
+  pool: CustomizationCatalogPool,
+): string {
+  return `${pool.chainId}:${pool.token}:${pool.name}`;
+}
+
+export function isAsyncWithdrawalHistory(row: HistoryEntry): boolean {
+  return (
+    row.action === "Request async withdrawal" ||
+    row.action === "Claim async withdrawal"
+  );
+}
+
+/** Rows `rebalanceLegs` is allowed to flip from false to true. */
+export function canOptInHistoryRebalance(row: HistoryEntry): boolean {
+  return isAsyncWithdrawalHistory(row) || row.action === "Deposit to protocol";
+}
+
+const NESTED_SAFE_ADDRESS_ENV = "NESTED_SAFE_ADDRESS";
+
+/** Skip `nested-safe-deposit` when the parent Safe fixture is absent or not an address. */
+export function skipNestedSafeAddressReason(): string | undefined {
+  const raw = process.env[NESTED_SAFE_ADDRESS_ENV]?.trim();
+  if (!raw) {
+    return (
+      `missing ${NESTED_SAFE_ADDRESS_ENV} — threshold-1 Base Safe that PRIVATE_KEY owns ` +
+      "(omit to skip nested-safe-deposit)"
+    );
+  }
+  if (!isAddress(raw)) {
+    return `${NESTED_SAFE_ADDRESS_ENV} must be an Ethereum address`;
+  }
+  return undefined;
+}
+
+/**
+ * Test fixture for {@link createSafeOwnerProvider}.
+ * Reads `NESTED_SAFE_ADDRESS` and `PRIVATE_KEY` from `.env.test`.
+ */
+export async function createNestedSafeDepositProvider(chain: Chain): Promise<{
+  provider: Awaited<ReturnType<typeof createSafeOwnerProvider>>;
+  safeAddress: Address;
+  ownerAddress: Address;
+}> {
+  const rawSafe = process.env[NESTED_SAFE_ADDRESS_ENV]?.trim();
+  const rawKey = process.env.PRIVATE_KEY?.trim();
+  if (!rawSafe || !isAddress(rawSafe)) {
+    throw new Error(`${NESTED_SAFE_ADDRESS_ENV} must be set to a Safe address`);
+  }
+  if (!rawKey || !PRIVATE_KEY_RE.test(rawKey)) {
+    throw new Error("PRIVATE_KEY must be a 32-byte hex string");
+  }
+
+  const safeAddress = getAddress(rawSafe);
+  const owner = privateKeyToAccount(rawKey as Hex);
+  const provider = await createSafeOwnerProvider({
+    safeAddress,
+    owner,
+    chain,
+  });
+  return {
+    provider,
+    safeAddress,
+    ownerAddress: owner.address,
+  };
 }
 
 export { pollUntil } from "../utils/poll";

@@ -7,6 +7,7 @@
  */
 
 import { SupportedChainId } from "../config/chains";
+import type { HistoryAssetType, VolumeAssetType } from "../types";
 
 /** Backend stack selector for URL helper functions. */
 export type BackendEnvironment = "production" | "staging" | "local";
@@ -97,13 +98,27 @@ export const ENDPOINTS = {
   USER_AGENT_DEPOSIT_INTENT_COMPLETE: (actionId: string) =>
     `/users/me/agent-deposit-intents/${encodeURIComponent(actionId)}/complete`,
   AGENT_DEPOSIT_INTENT_RESOLVE: "/agent-deposit-intents/resolve",
-  USER_WITHDRAW: "/users/withdraw",
-  PARTIAL_WITHDRAW: "/users/partial-withdraw",
+  USER_WITHDRAW: "/users/withdraw/v2",
+  PARTIAL_WITHDRAW: "/users/partial-withdraw/v2",
   LOG_DEPOSIT: "/users/log_deposit/v2",
-  DEPOSIT_STATUS: (depositId: string) => `/users/deposits/${depositId}`,
+  FIRST_PERMIT_DEPOSIT: "/users/me/permit-deposit",
+  FIRST_PERMIT_DEPOSIT_PREPARE: "/users/me/permit-deposit/prepare",
+  FIRST_PERMIT_DEPOSIT_SUBMIT: (id: string) =>
+    `/users/me/permit-deposit/${encodeURIComponent(id)}/submit`,
+  FUNDING_ORDERS: "/users/me/funding-orders",
+  FUNDING_ORDER: (orderId: string) =>
+    `/users/me/funding-orders/${encodeURIComponent(orderId)}`,
+  FUNDING_ORDER_QUOTE: (orderId: string) =>
+    `/users/me/funding-orders/${encodeURIComponent(orderId)}/quote`,
+  FUNDING_ORDER_EXECUTION: (orderId: string) =>
+    `/users/me/funding-orders/${encodeURIComponent(orderId)}/execution`,
+  DEPOSIT_STATUS: (depositId: string) => `/users/deposits/${depositId}/v2`,
+  WITHDRAW_STATUS: (withdrawalId: string) =>
+    `/users/withdrawals/${withdrawalId}`,
 
   // Safe Deployment (single endpoint)
   SAFE_DEPLOY: "/users/safe-deploy",
+  RZFI_CLAIM: "/users/rzfi-claim",
 
   // Multichain deploy for predeployed (pool) wallets — deploys + rotates the
   // same address on the requested chains (sponsored, no user signature).
@@ -125,13 +140,13 @@ export const ENDPOINTS = {
   DATA_HISTORY: (
     walletAddress: string,
     chainId: SupportedChainId,
-    assetType?: "usdc" | "eth" | "eurc",
+    assetType?: HistoryAssetType,
   ) =>
     `/data/history?walletAddress=${walletAddress}&chainId=${chainId}${
       assetType ? `&assetType=${assetType}` : ""
     }`,
   DATA_TVL: "/data/usd-tvl",
-  DATA_VOLUME: (assetType: "usdc" | "eth" | "eurc") =>
+  DATA_VOLUME: (assetType: VolumeAssetType) =>
     `/data/volume?assetType=${assetType}`,
   DATA_FIRST_TOPUP: (walletAddress: string, chainId: number) =>
     `/data/first-topup?walletAddress=${walletAddress}&chainId=${chainId}`,
@@ -185,14 +200,26 @@ export const ENDPOINTS = {
 
   // Customization
   CUSTOMIZE_BATCH: "/customization/customize-batch",
-  CUSTOMIZATION_POOLS: (protocolId: string, strategy?: string) =>
-    `/customization/pools?protocolId=${protocolId}${strategy ? `&strategy=${strategy}` : ""}`,
+  CUSTOMIZATION_POOLS: (
+    protocolId: string,
+    strategy?: string,
+    options?: { liveOnly?: boolean; includeStatus?: boolean },
+  ) => {
+    const query = [`protocolId=${protocolId}`];
+    if (strategy) query.push(`strategy=${strategy}`);
+    if (options?.liveOnly) query.push("liveOnly=true");
+    if (options?.includeStatus) query.push("includeStatus=true");
+    return `/customization/pools?${query.join("&")}`;
+  },
   CUSTOMIZATION_SELECTED_POOLS: (protocolId: string, chainId: number) =>
     `/customization/selected-pools?protocolId=${protocolId}&chainId=${chainId}`,
 } as const;
 
 // Data API Endpoints (v2)
 export const DATA_ENDPOINTS = {
+  // Merkl incentive campaigns
+  MERKL_CAMPAIGN_INFO: (campaign: string) => `/merkl/${campaign}/campaign-info`,
+
   // User Initialization
   USER_INITIALIZE: "/api/earnings/initialize",
 
@@ -212,33 +239,28 @@ export const DATA_ENDPOINTS = {
     return url;
   },
 
-  // Opportunities
+  // Opportunities. Omitted status means live pools. Pass not_live to
+  // read retired rows. The data API returns both when status is absent.
   OPPORTUNITIES_SAFE: (chainId?: number, asset?: string, status?: string) => {
     const params: string[] = [];
     if (chainId !== undefined) params.push(`chainId=${chainId}`);
     if (asset) params.push(`asset=${asset}`);
-    if (status) params.push(`status=${status}`);
-    return params.length > 0
-      ? `/opportunities/safe?${params.join("&")}`
-      : "/opportunities/safe";
+    params.push(`status=${status ?? "live"}`);
+    return `/opportunities/safe?${params.join("&")}`;
   },
   OPPORTUNITIES_DEGEN: (chainId?: number, asset?: string, status?: string) => {
     const params: string[] = [];
     if (chainId !== undefined) params.push(`chainId=${chainId}`);
     if (asset) params.push(`asset=${asset}`);
-    if (status) params.push(`status=${status}`);
-    return params.length > 0
-      ? `/opportunities/degen-strategies?${params.join("&")}`
-      : "/opportunities/degen-strategies";
+    params.push(`status=${status ?? "live"}`);
+    return `/opportunities/degen-strategies?${params.join("&")}`;
   },
   OPPORTUNITIES_ASYNC: (chainId?: number, asset?: string, status?: string) => {
     const params: string[] = [];
     if (chainId !== undefined) params.push(`chainId=${chainId}`);
     if (asset) params.push(`asset=${asset}`);
-    if (status) params.push(`status=${status}`);
-    return params.length > 0
-      ? `/opportunities/async?${params.join("&")}`
-      : "/opportunities/async";
+    params.push(`status=${status ?? "live"}`);
+    return `/opportunities/async?${params.join("&")}`;
   },
 
   // APY History

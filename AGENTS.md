@@ -43,7 +43,8 @@ Watch mode: `npx vitest src/integration/<feature-id>.integration.test.ts --fileP
 1. User connects EOA (`connectAccount` → SIWE).
 2. First `depositFunds` assigns a **pre-deployed Safe + session** from the wallet pool — do not
    document `deploySafe` / `createSessionKey` as required user steps.
-3. Pass the **EOA** as `userAddress`, never the Safe address.
+3. Pass the **EOA** as `userAddress` for pool onboarding. **Nested Safe owners** pass the parent
+   Safe address (same address returned from `connectAccount` when connected via Safe / WC).
 
 Legacy methods `deploySafe` and `createSessionKey` remain for backward compatibility but are
 deprecated for new integrations.
@@ -91,7 +92,7 @@ These `.agents/review/` policies are for automated CI and its JSON result only. 
    (mirror `examples/`); run `npm run test:integration` against local `zyfai-api`.
    Cross-repo flows: follow
    [`functional-feature-verification`](../.cursor/skills/functional-feature-verification/SKILL.md).
-4. User-facing changes need a changeset on the **feature branch** as soon as work starts (add `.changeset/*.md` with the first implementation commit, not at merge time). Run `npm run changeset` or author the file by hand; see [`docs/RELEASING.md`](docs/RELEASING.md) and [`.changeset/README.md`](.changeset/README.md).
+4. Every PR into `main` needs a new, non-empty `@zyfai/sdk` changeset on the **feature branch**, including docs, tests, and CI work (add `.changeset/*.md` with the first implementation commit). Do not manually bump package versions or consume changesets on `main`; merging a promotion PR into `release` does that automatically. See [`docs/RELEASING.md`](docs/RELEASING.md) and [`.changeset/README.md`](.changeset/README.md).
 5. Run `npm run check` before finishing.
 6. Public API comments: follow [`docs/TSDOC.md`](docs/TSDOC.md); run `npm run lint:tsdoc` on files you change.
 7. Durable lessons → `.cursor/learnings/` or `docs/engineering-history.md`.
