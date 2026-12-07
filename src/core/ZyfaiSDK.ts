@@ -1,4 +1,3 @@
-import { parseEventLogs } from "viem";
 /**
  * Zyfai SDK Main Class
  */
@@ -154,6 +153,8 @@ import {
   getAddress,
   isAddressEqual,
   encodeFunctionData,
+  parseEventLogs,
+  parseAbi,
   defineChain,
   type WalletClient,
   type PublicClient,
@@ -6616,7 +6617,7 @@ export class ZyfaiSDK {
     // transaction hash must be the executed chain transaction, not safeTxHash.
     const receipt = await getChainConfig(CARRY_CHAIN_ID, this.rpcUrls).publicClient.getTransactionReceipt({ hash: txHash as Hex });
     if (receipt.status !== "success") throw new Error("Carry transfer did not succeed");
-    const transfers = parseEventLogs({ abi: ERC20_ABI, eventName: "Transfer", logs: receipt.logs, strict: true });
+    const transfers = parseEventLogs({ abi: parseAbi(["event Transfer(address indexed from, address indexed to, uint256 value)"]), eventName: "Transfer", logs: receipt.logs, strict: true });
     const matches = transfers.filter((log) => isAddressEqual(log.address, CARRY_TOKEN_ADDRESS) &&
       isAddressEqual(log.args.from, reference.userAddress) &&
       isAddressEqual(log.args.to, reference.safeAddress) && log.args.value === BigInt(reference.amount));
