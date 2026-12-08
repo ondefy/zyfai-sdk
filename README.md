@@ -31,7 +31,7 @@ This package uses [Changesets](https://github.com/changesets/changesets) for ver
 
 ### Adding a changeset
 
-When your PR includes user-facing SDK changes:
+Every PR targeting `main` must include a new changeset for `@zyfai/sdk`, including docs, tests, and CI changes:
 
 ```bash
 npm run changeset
@@ -45,7 +45,7 @@ Commit the generated file in `.changeset/` with your PR.
 
 ### Publishing (maintainers)
 
-After changesets merge to `release`, a maintainer runs `npm run version-packages` (`changeset version`), then `npm publish`. Details: [`docs/RELEASING.md`](docs/RELEASING.md).
+Merge a promotion PR from `main` into `release` using **Create a merge commit**. GitHub Actions runs `changeset version`, validates the SDK, commits the version/changelog/lockfile updates on `release`, and publishes to npm using the `NPM_TOKEN` secret. Details and retry instructions: [`docs/RELEASING.md`](docs/RELEASING.md).
 
 ## Prerequisites
 
@@ -1854,7 +1854,7 @@ When a feature spans `zyfai-sdk`, `zyfai-api`, and optionally `predeployment-ser
 
 Contributions are welcome! Please open an issue or submit a pull request.
 
-PRs with user-facing SDK changes need a [changeset](docs/RELEASING.md) (`npm run changeset`).
+Every PR into `main` needs a new [changeset](docs/RELEASING.md) for `@zyfai/sdk` (`npm run changeset`).
 
 ## License
 

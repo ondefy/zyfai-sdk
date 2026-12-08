@@ -4,7 +4,7 @@ We use [Changesets](https://github.com/changesets/changesets) to manage versions
 
 ## When to add a changeset
 
-Add a changeset on the **feature branch** when work begins on **user-facing SDK behaviour** (public API, types consumers rely on, bug fixes, deprecations). Commit `.changeset/*.md` with the first implementation change, not only at PR review. Skip for docs-only, examples-only, or internal refactors with no release impact.
+Every PR targeting `main` must add a new, non-empty changeset for `@zyfai/sdk`, including docs, examples, tests, and CI changes. Add it on the **feature branch** with the first implementation commit. Describe the actual change and use a patch bump for maintenance work. Empty changesets and edits to an existing changeset do not satisfy CI.
 
 Agents (Cursor harness): if you touch `src/` API surface in `zyfai-sdk`, create or update a changeset in the same branch before finishing the task.
 
@@ -24,4 +24,4 @@ npm run changeset
 
 ## After merge
 
-A maintainer runs `npm run version-packages` (`changeset version`) on `release`, then publishes manually with `npm publish`. See [`docs/RELEASING.md`](../docs/RELEASING.md).
+Changesets accumulate on `main`. Merging a promotion PR into `release` with **Create a merge commit** automatically versions the batch, updates the changelog and npm lockfile, validates the SDK, commits the release files, and publishes to npm using `NPM_TOKEN`. No additional versioning PR is needed. See [`docs/RELEASING.md`](../docs/RELEASING.md).
