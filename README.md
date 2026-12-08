@@ -31,7 +31,7 @@ This package uses [Changesets](https://github.com/changesets/changesets) for ver
 
 ### Adding a changeset
 
-When your PR includes user-facing SDK changes:
+Every PR targeting `main` must include a new changeset for `@zyfai/sdk`, including docs, tests, and CI changes:
 
 ```bash
 npm run changeset
@@ -45,7 +45,7 @@ Commit the generated file in `.changeset/` with your PR.
 
 ### Publishing (maintainers)
 
-After changesets merge to `release`, a maintainer runs `npm run version-packages` (`changeset version`), then `npm publish`. Details: [`docs/RELEASING.md`](docs/RELEASING.md).
+Merge a promotion PR from `main` into `release` using **Create a merge commit**. GitHub Actions runs `changeset version`, validates the SDK, commits the version/changelog/lockfile updates on `release`, and publishes to npm using the `NPM_TOKEN` secret. Details and retry instructions: [`docs/RELEASING.md`](docs/RELEASING.md).
 
 ## Prerequisites
 
@@ -271,9 +271,12 @@ const userAddress = await sdk.connectAccount(provider, chainId);
 ```
 
 **Nested Safe owners:** use the parent Safe's WalletConnect or Safe App provider.
-Pass the authenticated parent address and its deployed chain to the SDK.
-`sendDeposit` handles child account setup and authorisation; owners confirm in Safe{Wallet}.
-Use the object form for direct deposits to capture an exact proposal reference:
+Pass the authenticated parent address and its deployed chain to the SDK. After
+`connectAccount`, call `getNestedSafeOnboardingStatus(parent, chainId)` to see
+which step is next (`deploy`, `deposit`, or `withdraw`). When `suggestedStep` is
+`deploy`, call `deploySafe` (nested owners get session registration in that path).
+Then fund with `sendDeposit`; owners confirm transfers in Safe{Wallet}. Use the
+object form for direct deposits to capture an exact proposal reference:
 
 ```typescript
 const sent = await sdk.sendDeposit({
@@ -301,8 +304,9 @@ lifecycle ID. Use `getWithdrawStatus`, `waitForWithdrawSettlement` and
 returns to the authenticated parent Safe.
 
 See the [nested Safe integration guide](https://docs.zyf.ai/docs/sdk/nested-safe-deposit)
-for the recommended frontend flow. Do not manage child deployment, session signing,
-or individual owner keys in your application.
+and [getNestedSafeOnboardingStatus](https://docs.zyf.ai/docs/sdk/api/get-nested-safe-onboarding-status)
+for the recommended frontend flow. Use the SDK for deploy, deposit, and withdraw;
+do not derive child addresses locally or ask customers to connect the child Safe.
 
 ##### `disconnectAccount(): Promise<void>`
 
@@ -344,9 +348,39 @@ Get the Smart Wallet (Safe) address for a user.
 }
 ```
 
+##### `getNestedSafeOnboardingStatus(userAddress: string, chainId: SupportedChainId): Promise<NestedSafeOnboardingStatusResponse>`
+
+Nested-parent onboarding snapshot after SIWE. Requires `connectAccount()` with the parent Safe.
+
+**Parameters:**
+
+- `userAddress`: Parent Safe address from `connectAccount`
+- `chainId`: Target chain ID (session readiness is per chain)
+
+**Returns:**
+
+```typescript
+{
+  success: boolean;
+  userAddress: string;
+  chainId: number;
+  status: {
+    isNestedOwner: boolean;
+    childRegistered: boolean;
+    childDeployed: boolean;
+    sessionActive: boolean;
+    hasPortfolioBalance: boolean;
+    suggestedStep: "deploy" | "deposit" | "withdraw" | "ready";
+    child: SmartWalletResponse | null;
+  };
+}
+```
+
+Gate treasury UI on `status.suggestedStep`. Docs: [nested Safe guide](https://docs.zyf.ai/docs/sdk/nested-safe-deposit), [API reference](https://docs.zyf.ai/docs/sdk/api/get-nested-safe-onboarding-status).
+
 ##### `deploySafe(userAddress: string, chainId: SupportedChainId, strategy?: Strategy): Promise<DeploySafeResponse>`
 
-> Advanced/legacy method. New partner integrations should call `sendDeposit()`, which orchestrates account setup. Do not call this method as a separate step for a parent Safe.
+> For EOA onboarding, prefer `sendDeposit()`, which orchestrates account setup. **Parent Safe treasuries** call `deploySafe` when `getNestedSafeOnboardingStatus` returns `suggestedStep: "deploy"`.
 
 Deploy a Safe smart wallet for a user. **Deployment is handled by the backend API**, which manages all RPC calls and bundler interactions. This avoids rate limiting issues.
 
@@ -1320,6 +1354,29 @@ Use `setAssetStrategy` rather than `updateUserProfile` here: the latter stores
 a strategy but does not compute a protocol list, which would leave NVDAc with
 nothing to deploy into. See [Set an asset's strategy](#set-an-assets-strategy).
 
+### Manual allocation
+
+`setManualAllocation` turns opportunity rebalancing off for one asset and sets
+per-chain vault weights. Basis points on each chain sum to `10000`. The call
+covers that asset's whole balance: do not send an amount. A suspended vault
+stays idle until the next save. `resumeOpportunityRebalance` turns opportunity
+rebalancing back on. `getAssetTypeSettings` includes the flag, targets, and
+`unconfiguredChains`.
+
+```typescript
+await sdk.setManualAllocation({
+  assetType: "usdc",
+  targets: [
+    {
+      chainId: 8453,
+      protocolId: "protocol-uuid",
+      pool: "USDC Vault",
+      weightBps: 10000,
+    },
+  ],
+});
+```
+
 ### 11. APY Per Strategy
 
 #### Get APY Per Strategy
@@ -1797,8 +1854,30 @@ When a feature spans `zyfai-sdk`, `zyfai-api`, and optionally `predeployment-ser
 
 Contributions are welcome! Please open an issue or submit a pull request.
 
-PRs with user-facing SDK changes need a [changeset](docs/RELEASING.md) (`npm run changeset`).
+Every PR into `main` needs a new [changeset](docs/RELEASING.md) for `@zyfai/sdk` (`npm run changeset`).
 
 ## License
 
 MIT
+
+
+### Bitcoin carry (Base, owner-authenticated)
+
+Carry is a separate borrowing product, not an ordinary cbBTC vault deposit. Rates are indicative, collateral can be liquidated, and the engine may use unleveraged lending instead of borrowing. The API controls the execution routes. The initial SDK supports existing deployed agent wallets with active sessions; new-wallet onboarding, cross-chain funding, partial exit and changing LTV are not exposed by these helpers.
+
+```ts
+const routes = await sdk.getCarryOpportunities({ ltv: 0.5, strategy: "safe" });
+// Obtain owner consent to leverage and liquidation risk in your UI before preparing.
+const prepared = await sdk.prepareCarryDeposit({ userAddress, amount: "1000000", ltv: 0.5, acknowledgeLiquidationRisk: true });
+// Persist prepared.reference before signing with the connected owner (including Safe UI).
+// Submit prepared.transfer on Base, then wait for the confirmed transaction receipt.
+const registration = await sdk.registerCarryDeposit(prepared.reference, confirmedTxHash);
+// Poll getDepositStatus(registration.id) for credit and getCarryPosition(userAddress) for the book.
+const settings = await sdk.getCarryPosition(userAddress);
+// After separately confirming a full exit with the owner:
+if (settings.position?.status === "open") {
+  await sdk.redeemCarryPosition({ userAddress, carryPositionId: settings.position.id, confirm: true });
+}
+````
+
+If registration fails after broadcast, retry with the same reference and hash; never repeat the transfer or call generic logDeposit. Do not cancel a reservation after broadcast. The backend may retain residual debt after redemption; an accepted request or custody credit is not settlement. Owner-authenticated endpoints are not delegated MCP endpoints. Follow the carry page for unfunded cancellation, recovery and LTV changes. Enable for partners only after staging tests and backend product availability are confirmed.

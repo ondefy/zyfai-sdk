@@ -19,9 +19,13 @@ jobs:
           node-version: "20"
           cache: npm
       - run: npm ci
+      - name: Require changeset
+        if: github.base_ref == 'main'
+        env:
+          CHANGESET_BASE_REF: ${{ github.event.pull_request.base.sha }}
+        run: bash .github/scripts/require-changeset.sh
       - run: npm run typecheck
       - name: Unit tests
         run: npm run test:unit
+      - run: npm run test:release
       - run: npm run build
-      - if: github.event_name == 'pull_request' && github.base_ref == 'main'
-        run: bash .github/scripts/require-changeset.sh

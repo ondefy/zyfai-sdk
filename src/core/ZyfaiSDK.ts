@@ -3,6 +3,8 @@
  */
 
 import { HttpClient } from "../utils/http-client";
+import { assertCarryAmount, assertCarryLtv, assertCarryReference, carryOptionsPath, CARRY_CHAIN_ID, CARRY_TOKEN_ADDRESS } from "../deposits/carry";
+import type { CarryOption, CarrySettings, CarryStrategy, CarryDepositReference, PreparedCarryDeposit, CarryPosition, CarryDepositRegistration } from "../types/carry";
 import { pollUntil, sleep } from "../utils/poll";
 import { isWithdrawSettlementTerminal } from "../utils/withdraw-lifecycle-polling";
 import {
@@ -120,6 +122,9 @@ import type {
   GetAvailablePoolsOptions,
   GetPoolsResponse,
   GetSelectedPoolsResponse,
+  AssetTypeSettingsRow,
+  SetManualAllocationRequest,
+  ResumeOpportunityRebalanceRequest,
   SimulateBestPositionsParams,
   SimulateBestPositionsResponse,
   ZyfaiEventHandlers,
@@ -151,6 +156,8 @@ import {
   getAddress,
   isAddressEqual,
   encodeFunctionData,
+  parseEventLogs,
+  parseAbi,
   defineChain,
   type WalletClient,
   type PublicClient,
@@ -1714,17 +1721,45 @@ export class ZyfaiSDK {
   }
 
   /**
-   * Nested-parent onboarding snapshot for a connected parent Safe address.
+   * Return nested-parent onboarding flags and the suggested next treasury step.
    *
    * @group Deposits and withdrawals
    *
-   * @remarks Combines child resolution ({@link ZyfaiSDK.getSmartWalletAddress}),
-   * session state (account registration plus per-chain safe-deploy readiness),
-   * and portfolio balances
+   * @remarks Requires SIWE via {@link ZyfaiSDK.connectAccount}. Combines child
+   * resolution ({@link ZyfaiSDK.getSmartWalletAddress}), account session
+   * registration, per-chain safe-deploy readiness, and portfolio balances
    * ({@link ZyfaiSDK.getPortfolio}). Wallet connect remains integrator-side.
+   *
+   * `status.sessionActive` is scoped to `chainId`: the account may have
+   * `hasActiveSessionKey` while another chain still needs {@link ZyfaiSDK.deploySafe}.
+   * When the child is deployed but the session is inactive on the requested chain,
+   * `status.suggestedStep` is `"deploy"` (call `deploySafe` again).
+   *
+   * `status.suggestedStep` is `"deploy"` when the owner is not a nested Safe, the
+   * child is missing or not deployed, or the session is inactive; `"deposit"` when
+   * the session is ready and there is no withdrawable balance; `"withdraw"` when
+   * the child holds withdrawable funds. The `"ready"` type variant is reserved;
+   * current logic does not return it.
    *
    * @param userAddress - Parent Safe address from {@link ZyfaiSDK.connectAccount}
    * @param chainId - Target chain (deployment and session are per chain)
+   *
+   * @returns Success wrapper with {@link NestedSafeOnboardingStatus} on `status`
+   *
+   * @throws When `userAddress` is empty, `chainId` is unsupported, or
+   * `userAddress` does not match the authenticated wallet
+   *
+   * @see https://docs.zyf.ai/docs/sdk/nested-safe-deposit Nested Safe integration
+   * @see https://docs.zyf.ai/docs/sdk/api/get-nested-safe-onboarding-status API reference
+   *
+   * @example
+   * ```typescript
+   * const parent = await sdk.connectAccount(provider, chainId);
+   * const { status } = await sdk.getNestedSafeOnboardingStatus(parent, chainId);
+   * if (status.suggestedStep === "deploy") {
+   *   await sdk.deploySafe(parent, chainId);
+   * }
+   * ```
    */
   async getNestedSafeOnboardingStatus(
     userAddress: string,
@@ -6498,9 +6533,162 @@ export class ZyfaiSDK {
    *
    * @group Agent management
    */
-  async getAssetTypeSettings(): Promise<unknown> {
+  async getAssetTypeSettings(): Promise<AssetTypeSettingsRow[]> {
     await this.authenticateUser();
     return this.httpClient.get(ENDPOINTS.USER_ASSET_TYPE_SETTINGS);
+  }
+
+  /** Discover indicative Base cbBTC/USDC carry routes. Partner key only; not a promise of execution. */
+  async getCarryOpportunities(params: { ltv: number; strategy: CarryStrategy }): Promise<CarryOption[]> {
+    const response = await this.httpClient.dataGet<{ data: CarryOption[] }>(carryOptionsPath(params.ltv, params.strategy));
+    if (!Array.isArray(response.data)) throw new Error("Unexpected carry opportunities response");
+    return response.data;
+  }
+
+  private async assertCarryOwner(userAddress: string): Promise<void> {
+    await this.authenticateUser();
+    if (!this.sessionEoa || !isAddressEqual(getAddress(userAddress), this.sessionEoa)) {
+      throw new Error("Carry requires the authenticated owner address");
+    }
+    if (this.sessionChannel === "agent") {
+      throw new Error("Carry requires owner authentication; use the Zyfai carry page");
+    }
+  }
+
+  /** Read the owner's carry book separately from normal yield positions. */
+  async getCarryPosition(userAddress: string): Promise<CarrySettings> {
+    await this.assertCarryOwner(userAddress);
+    const response = await this.httpClient.get<{ cbbtc_carry: CarrySettings }>(ENDPOINTS.USER_CARRY);
+    if (!response.cbbtc_carry) throw new Error("Unexpected carry settings response");
+    return response.cbbtc_carry;
+  }
+
+  /**
+   * Reserve a Base cbBTC carry deposit and build unsigned transfer calldata.
+   * The integrator must persist the reference before signing, and use registerCarryDeposit
+   * after confirmation. Never send this transfer through the ordinary deposit path.
+   * Requires a ready agent wallet and explicit consent to borrowing and liquidation risk.
+   */
+  async prepareCarryDeposit(params: {
+    userAddress: string;
+    amount: string;
+    ltv: number;
+    acknowledgeLiquidationRisk: true;
+  }): Promise<PreparedCarryDeposit> {
+    assertCarryAmount(params.amount);
+    assertCarryLtv(params.ltv);
+    if (params.acknowledgeLiquidationRisk !== true) throw new Error("Explicit carry risk acknowledgement is required");
+    await this.assertCarryOwner(params.userAddress);
+    const userAddress = getAddress(params.userAddress);
+    const me = await this.httpClient.get<{ smartWallet?: Address; hasActiveSessionKey?: boolean }>(ENDPOINTS.USER_ME);
+    if (!me.smartWallet || !me.hasActiveSessionKey) throw new Error("A ready agent wallet and active session are required");
+    const safeAddress = getAddress(me.smartWallet);
+    const chain = getChainConfig(CARRY_CHAIN_ID, this.rpcUrls);
+    if (!(await isSafeDeployed(safeAddress, chain.publicClient))) throw new Error("Agent wallet must be deployed on Base");
+    const current = await this.getCarryPosition(userAddress);
+    if (current.position) throw new Error("A carry book already exists; resume or redeem it before creating another");
+    const position = await this.httpClient.post<CarryPosition>(ENDPOINTS.USER_CARRY, { amount: params.amount, ltv: params.ltv });
+    const reference: CarryDepositReference = {
+      userAddress, chainId: CARRY_CHAIN_ID, carryPositionId: position.id,
+      amount: params.amount, safeAddress, tokenAddress: CARRY_TOKEN_ADDRESS,
+    };
+    assertCarryReference(reference, position);
+    if (position.status !== "awaiting_funds") throw new Error("Carry reservation is not awaiting funds");
+    return {
+      position, reference,
+      transfer: {
+        to: CARRY_TOKEN_ADDRESS,
+        data: encodeFunctionData({ abi: ERC20_ABI, functionName: "transfer", args: [safeAddress, BigInt(params.amount)] }),
+        value: "0",
+      },
+    };
+  }
+
+  /**
+   * Register a confirmed owner-signed transfer with its original carry reservation.
+   * Retry the same reference and hash on failure; never broadcast another transfer.
+   * The response tracks custody credit, not completion of the carry investment.
+   */
+  async registerCarryDeposit(reference: CarryDepositReference, txHash: string): Promise<CarryDepositRegistration> {
+    assertCarryAmount(reference.amount);
+    if (reference.chainId !== CARRY_CHAIN_ID || !isAddressEqual(reference.tokenAddress, CARRY_TOKEN_ADDRESS) ||
+        !reference.carryPositionId || !/^0x[0-9a-fA-F]{64}$/.test(txHash)) throw new Error("Invalid carry deposit reference or transaction hash");
+    await this.assertCarryOwner(reference.userAddress);
+    const me = await this.httpClient.get<{ smartWallet?: Address }>(ENDPOINTS.USER_ME);
+    if (!me.smartWallet || !isAddressEqual(me.smartWallet, reference.safeAddress)) throw new Error("Carry reference does not match the owner's agent wallet");
+    // Verify the exact owner-to-agent transfer before registration. A Safe
+    // transaction hash must be the executed chain transaction, not safeTxHash.
+    const receipt = await getChainConfig(CARRY_CHAIN_ID, this.rpcUrls).publicClient.getTransactionReceipt({ hash: txHash as Hex });
+    if (receipt.status !== "success") throw new Error("Carry transfer did not succeed");
+    const transfers = parseEventLogs({ abi: parseAbi(["event Transfer(address indexed from, address indexed to, uint256 value)"]), eventName: "Transfer", logs: receipt.logs, strict: true });
+    const matches = transfers.filter((log) => isAddressEqual(log.address, CARRY_TOKEN_ADDRESS) &&
+      isAddressEqual(log.args.from, reference.userAddress) &&
+      isAddressEqual(log.args.to, reference.safeAddress) && log.args.value === BigInt(reference.amount));
+    if (matches.length !== 1) throw new Error("Expected exactly one confirmed cbBTC transfer matching the carry reference");
+    return this.httpClient.post<CarryDepositRegistration>(ENDPOINTS.LOG_DEPOSIT, {
+      chainId: CARRY_CHAIN_ID, transaction: txHash, token: CARRY_TOKEN_ADDRESS,
+      amount: reference.amount, carryPositionId: reference.carryPositionId,
+    });
+  }
+
+  /**
+   * Request a full carry redemption to the owner, or cancel an unfunded reservation.
+   * A successful response only acknowledges the request; poll getCarryPosition.
+   * Never cancel a reservation if a transfer has been broadcast or may still land.
+   */
+  async redeemCarryPosition(params: { userAddress: string; carryPositionId: string; confirm: true }): Promise<{ success: boolean; message: string }> {
+    if (params.confirm !== true) throw new Error("Explicit carry redemption confirmation is required");
+    const settings = await this.getCarryPosition(params.userAddress);
+    if (!settings.position || settings.position.id !== params.carryPositionId) throw new Error("Carry position changed; refresh before redeeming");
+    if (settings.position.status === "awaiting_funds") throw new Error("Unfunded reservations must be cancelled on the carry page after checking for pending transfers");
+    if (settings.position.status !== "open") throw new Error("Carry position is not open; wait for settlement");
+    return this.httpClient.post<{ success: boolean; message: string }>(ENDPOINTS.USER_CARRY_REDEEM, {});
+  }
+
+
+  /**
+   * Point one asset at chosen vaults and percentages, per chain, and turn
+   * opportunity rebalancing off for that asset's whole balance.
+   *
+   * Percentages are basis points and sum to 10000 on each chain. A suspended
+   * vault stays idle until the next save. There is no amount field: the switch
+   * covers the asset.
+   *
+   * @group Agent management
+   *
+   * @remarks Execution API. Requires {@link ZyfaiSDK.connectAccount} (SIWE).
+   */
+  async setManualAllocation(
+    request: SetManualAllocationRequest,
+  ): Promise<{ success: true }> {
+    await this.authenticateUser();
+    const targets = request.targets.map((target) => ({
+      chainId: target.chainId,
+      protocolId: target.protocolId,
+      pool: target.pool,
+      weightBps: target.weightBps,
+    }));
+    assertManualAllocationTargets(targets);
+    return this.httpClient.post(ENDPOINTS.USER_MANUAL_ALLOCATION, {
+      assetType: request.assetType,
+      targets,
+    });
+  }
+
+  /**
+   * Turn opportunity rebalancing back on for one asset and drop its manual targets.
+   *
+   * @group Agent management
+   *
+   * @remarks Execution API. Requires {@link ZyfaiSDK.connectAccount} (SIWE).
+   */
+  async resumeOpportunityRebalance(
+    request: ResumeOpportunityRebalanceRequest,
+  ): Promise<{ success: true }> {
+    await this.authenticateUser();
+    return this.httpClient.post(ENDPOINTS.USER_MANUAL_ALLOCATION_RESUME, {
+      assetType: request.assetType,
+    });
   }
 
   /**
@@ -7466,5 +7654,33 @@ export class ZyfaiSDK {
       closed = true;
       ws?.close();
     };
+  }
+}
+
+const MANUAL_ALLOCATION_CHAIN_IDS = [1, 8453, 42161];
+
+function assertManualAllocationTargets(
+  targets: { chainId: number; weightBps: number }[],
+): void {
+  if (targets.length === 0) {
+    throw new Error("at least one target is required");
+  }
+  const byChain = new Map<number, number>();
+  for (const target of targets) {
+    if (!MANUAL_ALLOCATION_CHAIN_IDS.includes(target.chainId)) {
+      throw new Error(`chain ${target.chainId} is not an execution chain`);
+    }
+    if (!Number.isInteger(target.weightBps) || target.weightBps <= 0) {
+      throw new Error("weightBps must be a positive integer");
+    }
+    byChain.set(
+      target.chainId,
+      (byChain.get(target.chainId) ?? 0) + target.weightBps,
+    );
+  }
+  for (const [chainId, sum] of byChain) {
+    if (sum !== 10_000) {
+      throw new Error(`chain ${chainId} weights sum to ${sum}`);
+    }
   }
 }
