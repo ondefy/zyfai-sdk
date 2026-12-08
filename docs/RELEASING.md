@@ -34,7 +34,7 @@ As of December 2026, [npm documents that direct publishing with granular access 
 4. It runs `npm run check`, commits the generated files on `release`, and pushes that commit **before** publishing. A rejected push stops publication.
 5. It runs `npm run release` (`changeset publish`) with `NPM_TOKEN`, then pushes the version tag. The public package uses npm's default `latest` dist-tag.
 
-Closing an unmerged PR, merging into `main`, and direct pushes do not publish. The bot's release commit does not trigger another release. Releases share one concurrency group and running releases are never cancelled. Closely spaced promotions can be combined into one batch; queued runs check out the current tip and do not bump a batch twice.
+Closing an unmerged PR, merging into `main`, merging any head branch other than `main` into `release`, and direct pushes do not publish. The bot's release commit does not trigger another release. Releases share one concurrency group and running releases are never cancelled. Closely spaced promotions can be combined into one batch; queued runs check out the current tip and do not bump a batch twice.
 
 ### Branch history
 
