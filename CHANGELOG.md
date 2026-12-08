@@ -1,5 +1,17 @@
 # @zyfai/sdk
 
+## 1.11.0
+
+### Minor Changes
+
+- [#126](https://github.com/ondefy/zyfai-sdk/pull/126) [`435de34`](https://github.com/ondefy/zyfai-sdk/commit/435de34ec641e1aa9548d730122cfd0c33a7a679) Thanks [@joepegler](https://github.com/joepegler)! - Add dedicated Base cbBTC carry discovery, owner position reads, unsigned deposit reservation and registration, and full redemption helpers. Keep borrowing products separate from ordinary yield.
+
+- [#127](https://github.com/ondefy/zyfai-sdk/pull/127) [`db099c3`](https://github.com/ondefy/zyfai-sdk/commit/db099c33505a8eb0164514e7ba1bc2cfb8d50558) Thanks [@joepegler](https://github.com/joepegler)! - Add `setManualAllocation` and `resumeOpportunityRebalance`, and return manual allocation targets from `getAssetTypeSettings`.
+
+### Patch Changes
+
+- [#69](https://github.com/ondefy/zyfai-sdk/pull/69) [`c6e06ea`](https://github.com/ondefy/zyfai-sdk/commit/c6e06ea9aa182626ebb6c63df3e832ea66b049a7) Thanks [@joepegler](https://github.com/joepegler)! - Automate SDK versioning and npm publishing when pull requests merge into release, and require a release changeset for every pull request into main.
+
 ## 1.10.2
 
 ### Patch Changes
