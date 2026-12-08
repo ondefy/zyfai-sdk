@@ -284,3 +284,5 @@ export {
   ERC7579_LAUNCHPAD_ADDRESS,
   POOL_MODULE_ADDRESSES,
 } from "./config/modules";
+
+export type { CarryStrategy, CarryOption, CarryPosition, CarrySettings, CarryDepositReference, PreparedCarryDeposit, CarryDepositRegistration } from "./types/carry";

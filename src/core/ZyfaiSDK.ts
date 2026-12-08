@@ -3,6 +3,8 @@
  */
 
 import { HttpClient } from "../utils/http-client";
+import { assertCarryAmount, assertCarryLtv, assertCarryReference, carryOptionsPath, CARRY_CHAIN_ID, CARRY_TOKEN_ADDRESS } from "../deposits/carry";
+import type { CarryOption, CarrySettings, CarryStrategy, CarryDepositReference, PreparedCarryDeposit, CarryPosition, CarryDepositRegistration } from "../types/carry";
 import { pollUntil, sleep } from "../utils/poll";
 import { isWithdrawSettlementTerminal } from "../utils/withdraw-lifecycle-polling";
 import {
@@ -154,6 +156,8 @@ import {
   getAddress,
   isAddressEqual,
   encodeFunctionData,
+  parseEventLogs,
+  parseAbi,
   defineChain,
   type WalletClient,
   type PublicClient,
@@ -6533,6 +6537,114 @@ export class ZyfaiSDK {
     await this.authenticateUser();
     return this.httpClient.get(ENDPOINTS.USER_ASSET_TYPE_SETTINGS);
   }
+
+  /** Discover indicative Base cbBTC/USDC carry routes. Partner key only; not a promise of execution. */
+  async getCarryOpportunities(params: { ltv: number; strategy: CarryStrategy }): Promise<CarryOption[]> {
+    const response = await this.httpClient.dataGet<{ data: CarryOption[] }>(carryOptionsPath(params.ltv, params.strategy));
+    if (!Array.isArray(response.data)) throw new Error("Unexpected carry opportunities response");
+    return response.data;
+  }
+
+  private async assertCarryOwner(userAddress: string): Promise<void> {
+    await this.authenticateUser();
+    if (!this.sessionEoa || !isAddressEqual(getAddress(userAddress), this.sessionEoa)) {
+      throw new Error("Carry requires the authenticated owner address");
+    }
+    if (this.sessionChannel === "agent") {
+      throw new Error("Carry requires owner authentication; use the Zyfai carry page");
+    }
+  }
+
+  /** Read the owner's carry book separately from normal yield positions. */
+  async getCarryPosition(userAddress: string): Promise<CarrySettings> {
+    await this.assertCarryOwner(userAddress);
+    const response = await this.httpClient.get<{ cbbtc_carry: CarrySettings }>(ENDPOINTS.USER_CARRY);
+    if (!response.cbbtc_carry) throw new Error("Unexpected carry settings response");
+    return response.cbbtc_carry;
+  }
+
+  /**
+   * Reserve a Base cbBTC carry deposit and build unsigned transfer calldata.
+   * The integrator must persist the reference before signing, and use registerCarryDeposit
+   * after confirmation. Never send this transfer through the ordinary deposit path.
+   * Requires a ready agent wallet and explicit consent to borrowing and liquidation risk.
+   */
+  async prepareCarryDeposit(params: {
+    userAddress: string;
+    amount: string;
+    ltv: number;
+    acknowledgeLiquidationRisk: true;
+  }): Promise<PreparedCarryDeposit> {
+    assertCarryAmount(params.amount);
+    assertCarryLtv(params.ltv);
+    if (params.acknowledgeLiquidationRisk !== true) throw new Error("Explicit carry risk acknowledgement is required");
+    await this.assertCarryOwner(params.userAddress);
+    const userAddress = getAddress(params.userAddress);
+    const me = await this.httpClient.get<{ smartWallet?: Address; hasActiveSessionKey?: boolean }>(ENDPOINTS.USER_ME);
+    if (!me.smartWallet || !me.hasActiveSessionKey) throw new Error("A ready agent wallet and active session are required");
+    const safeAddress = getAddress(me.smartWallet);
+    const chain = getChainConfig(CARRY_CHAIN_ID, this.rpcUrls);
+    if (!(await isSafeDeployed(safeAddress, chain.publicClient))) throw new Error("Agent wallet must be deployed on Base");
+    const current = await this.getCarryPosition(userAddress);
+    if (current.position) throw new Error("A carry book already exists; resume or redeem it before creating another");
+    const position = await this.httpClient.post<CarryPosition>(ENDPOINTS.USER_CARRY, { amount: params.amount, ltv: params.ltv });
+    const reference: CarryDepositReference = {
+      userAddress, chainId: CARRY_CHAIN_ID, carryPositionId: position.id,
+      amount: params.amount, safeAddress, tokenAddress: CARRY_TOKEN_ADDRESS,
+    };
+    assertCarryReference(reference, position);
+    if (position.status !== "awaiting_funds") throw new Error("Carry reservation is not awaiting funds");
+    return {
+      position, reference,
+      transfer: {
+        to: CARRY_TOKEN_ADDRESS,
+        data: encodeFunctionData({ abi: ERC20_ABI, functionName: "transfer", args: [safeAddress, BigInt(params.amount)] }),
+        value: "0",
+      },
+    };
+  }
+
+  /**
+   * Register a confirmed owner-signed transfer with its original carry reservation.
+   * Retry the same reference and hash on failure; never broadcast another transfer.
+   * The response tracks custody credit, not completion of the carry investment.
+   */
+  async registerCarryDeposit(reference: CarryDepositReference, txHash: string): Promise<CarryDepositRegistration> {
+    assertCarryAmount(reference.amount);
+    if (reference.chainId !== CARRY_CHAIN_ID || !isAddressEqual(reference.tokenAddress, CARRY_TOKEN_ADDRESS) ||
+        !reference.carryPositionId || !/^0x[0-9a-fA-F]{64}$/.test(txHash)) throw new Error("Invalid carry deposit reference or transaction hash");
+    await this.assertCarryOwner(reference.userAddress);
+    const me = await this.httpClient.get<{ smartWallet?: Address }>(ENDPOINTS.USER_ME);
+    if (!me.smartWallet || !isAddressEqual(me.smartWallet, reference.safeAddress)) throw new Error("Carry reference does not match the owner's agent wallet");
+    // Verify the exact owner-to-agent transfer before registration. A Safe
+    // transaction hash must be the executed chain transaction, not safeTxHash.
+    const receipt = await getChainConfig(CARRY_CHAIN_ID, this.rpcUrls).publicClient.getTransactionReceipt({ hash: txHash as Hex });
+    if (receipt.status !== "success") throw new Error("Carry transfer did not succeed");
+    const transfers = parseEventLogs({ abi: parseAbi(["event Transfer(address indexed from, address indexed to, uint256 value)"]), eventName: "Transfer", logs: receipt.logs, strict: true });
+    const matches = transfers.filter((log) => isAddressEqual(log.address, CARRY_TOKEN_ADDRESS) &&
+      isAddressEqual(log.args.from, reference.userAddress) &&
+      isAddressEqual(log.args.to, reference.safeAddress) && log.args.value === BigInt(reference.amount));
+    if (matches.length !== 1) throw new Error("Expected exactly one confirmed cbBTC transfer matching the carry reference");
+    return this.httpClient.post<CarryDepositRegistration>(ENDPOINTS.LOG_DEPOSIT, {
+      chainId: CARRY_CHAIN_ID, transaction: txHash, token: CARRY_TOKEN_ADDRESS,
+      amount: reference.amount, carryPositionId: reference.carryPositionId,
+    });
+  }
+
+  /**
+   * Request a full carry redemption to the owner, or cancel an unfunded reservation.
+   * A successful response only acknowledges the request; poll getCarryPosition.
+   * Never cancel a reservation if a transfer has been broadcast or may still land.
+   */
+  async redeemCarryPosition(params: { userAddress: string; carryPositionId: string; confirm: true }): Promise<{ success: boolean; message: string }> {
+    if (params.confirm !== true) throw new Error("Explicit carry redemption confirmation is required");
+    const settings = await this.getCarryPosition(params.userAddress);
+    if (!settings.position || settings.position.id !== params.carryPositionId) throw new Error("Carry position changed; refresh before redeeming");
+    if (settings.position.status === "awaiting_funds") throw new Error("Unfunded reservations must be cancelled on the carry page after checking for pending transfers");
+    if (settings.position.status !== "open") throw new Error("Carry position is not open; wait for settlement");
+    return this.httpClient.post<{ success: boolean; message: string }>(ENDPOINTS.USER_CARRY_REDEEM, {});
+  }
+
 
   /**
    * Point one asset at chosen vaults and percentages, per chain, and turn

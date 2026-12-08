@@ -88,6 +88,8 @@ export const ENDPOINTS = {
 
   // User
   USER_ME: "/users/me",
+  USER_CARRY: "/users/carry",
+  USER_CARRY_REDEEM: "/users/carry/redeem",
   USER_ASSET_TYPE_SETTINGS: "/users/asset-type-settings",
   USER_MANUAL_ALLOCATION: "/users/me/manual-allocation",
   USER_MANUAL_ALLOCATION_RESUME: "/users/me/manual-allocation/resume",

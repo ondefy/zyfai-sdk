@@ -1859,3 +1859,25 @@ Every PR into `main` needs a new [changeset](docs/RELEASING.md) for `@zyfai/sdk`
 ## License
 
 MIT
+
+
+### Bitcoin carry (Base, owner-authenticated)
+
+Carry is a separate borrowing product, not an ordinary cbBTC vault deposit. Rates are indicative, collateral can be liquidated, and the engine may use unleveraged lending instead of borrowing. The API controls the execution routes. The initial SDK supports existing deployed agent wallets with active sessions; new-wallet onboarding, cross-chain funding, partial exit and changing LTV are not exposed by these helpers.
+
+```ts
+const routes = await sdk.getCarryOpportunities({ ltv: 0.5, strategy: "safe" });
+// Obtain owner consent to leverage and liquidation risk in your UI before preparing.
+const prepared = await sdk.prepareCarryDeposit({ userAddress, amount: "1000000", ltv: 0.5, acknowledgeLiquidationRisk: true });
+// Persist prepared.reference before signing with the connected owner (including Safe UI).
+// Submit prepared.transfer on Base, then wait for the confirmed transaction receipt.
+const registration = await sdk.registerCarryDeposit(prepared.reference, confirmedTxHash);
+// Poll getDepositStatus(registration.id) for credit and getCarryPosition(userAddress) for the book.
+const settings = await sdk.getCarryPosition(userAddress);
+// After separately confirming a full exit with the owner:
+if (settings.position?.status === "open") {
+  await sdk.redeemCarryPosition({ userAddress, carryPositionId: settings.position.id, confirm: true });
+}
+````
+
+If registration fails after broadcast, retry with the same reference and hash; never repeat the transfer or call generic logDeposit. Do not cancel a reservation after broadcast. The backend may retain residual debt after redemption; an accepted request or custody credit is not settlement. Owner-authenticated endpoints are not delegated MCP endpoints. Follow the carry page for unfunded cancellation, recovery and LTV changes. Enable for partners only after staging tests and backend product availability are confirmed.
