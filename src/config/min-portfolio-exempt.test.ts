@@ -12,6 +12,16 @@ describe("isMainnetMinPortfolioExempt", () => {
     expect(isMainnetMinPortfolioExempt(1, child)).toBe(true);
   });
 
+  it("waives mainnet minimum for nested Safe 0x0347 and its child", () => {
+    const parent = "0x0347d2b77E401895A26DC1125721e4A63914912A";
+    const child = "0x3Cd0ECecF970862a746d6e3977635B878f3FBC33";
+
+    expect(isMainnetMinPortfolioExempt(1, parent)).toBe(true);
+    expect(isMainnetMinPortfolioExempt(1, parent, child)).toBe(true);
+    expect(isMainnetMinPortfolioExempt(1, child)).toBe(true);
+    expect(isMainnetMinPortfolioExempt(8453, parent, child)).toBe(false);
+  });
+
   it("does not waive on L2 or for unrelated addresses", () => {
     expect(
       isMainnetMinPortfolioExempt(
