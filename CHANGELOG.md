@@ -1,5 +1,11 @@
 # @zyfai/sdk
 
+## 1.11.1
+
+### Patch Changes
+
+- [#130](https://github.com/ondefy/zyfai-sdk/pull/130) [`2713e94`](https://github.com/ondefy/zyfai-sdk/commit/2713e94ab23f3a7d43cfa62d43399f5d053f7232) Thanks [@PaulDeFi](https://github.com/PaulDeFi)! - Waive the Ethereum mainnet minimum portfolio balance for the nested Safe integration test treasury (parent `0x0347d2b77E401895A26DC1125721e4A63914912A`, child `0x3Cd0ECecF970862a746d6e3977635B878f3FBC33`).
+
 ## 1.11.0
 
 ### Minor Changes
