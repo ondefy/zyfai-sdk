@@ -3,6 +3,11 @@
  */
 
 import { HttpClient } from "../utils/http-client";
+import {
+  assessPool,
+  stripRiskMetricSeries,
+  type CollateralTier,
+} from "./pool-assessment";
 import { assertCarryAmount, assertCarryLtv, assertCarryReference, carryOptionsPath, CARRY_CHAIN_ID, CARRY_TOKEN_ADDRESS } from "../deposits/carry";
 import type { CarryOption, CarrySettings, CarryStrategy, CarryDepositReference, PreparedCarryDeposit, CarryPosition, CarryDepositRegistration } from "../types/carry";
 import { pollUntil, sleep } from "../utils/poll";
@@ -6124,6 +6129,8 @@ export class ZyfaiSDK {
                 avgCombinedApy15d: o.averageCombinedApy15Days ?? null,
                 avgCombinedApy30d: o.averageCombinedApy30Days ?? null,
                 collateralSymbols: o.collateral_symbols || [],
+                tvlUsd: tvl,
+                strategyType: "safe" as const,
               };
             })
         : [];
@@ -6188,6 +6195,8 @@ export class ZyfaiSDK {
                 avgCombinedApy15d: o.averageCombinedApy15Days ?? null,
                 avgCombinedApy30d: o.averageCombinedApy30Days ?? null,
                 collateralSymbols: o.collateral_symbols || [],
+                tvlUsd: tvl,
+                strategyType: "degen" as const,
               };
             })
         : [];
@@ -6215,7 +6224,7 @@ export class ZyfaiSDK {
     asset?: string,
   ): Promise<any> {
     const pools = await this.getActiveConservativeOppsRisk(chainId, asset);
-    return pools.map((p: any) => this.derivePoolStatus(p));
+    return this.withAssessment(pools);
   }
 
   /**
@@ -6231,7 +6240,7 @@ export class ZyfaiSDK {
     asset?: string,
   ): Promise<any> {
     const pools = await this.getActiveAggressiveOppsRisk(chainId, asset);
-    return pools.map((p: any) => this.derivePoolStatus(p));
+    return this.withAssessment(pools);
   }
 
   private derivePoolStatus(p: any) {
@@ -6291,6 +6300,156 @@ export class ZyfaiSDK {
       liquidityDepth: p.liquidityDepth,
       avgCombinedApy7d: p.avgCombinedApy7d,
     };
+  }
+
+  private async withAssessment(pools: any[]): Promise<any[]> {
+    const statuses = await this.getCollateralStatuses();
+    return pools.map((pool) => ({
+      ...this.derivePoolStatus(pool),
+      assessment: assessPool(pool, statuses),
+    }));
+  }
+
+  /**
+   * Active advanced (async) pools with the same risk fields as the other tiers.
+   */
+  async getActiveAdvancedOppsRisk(
+    chainId?: number,
+    asset?: string,
+  ): Promise<any> {
+    try {
+      const response = await this.httpClient.dataGet<any>(
+        DATA_ENDPOINTS.OPPORTUNITIES_ASYNC(chainId, asset),
+      );
+      const data = response.data || response || [];
+      if (!Array.isArray(data)) return [];
+      return data
+        .filter((o: any) => o.status === "live")
+        .map((o: any) => {
+          const tvl = o.tvl || 0;
+          const liquidity = o.liquidity || 0;
+          const utilizationRate = tvl > 0 ? (tvl - liquidity) / tvl : 0;
+          return {
+            poolName: o.pool_name,
+            protocolName: o.protocol_name,
+            chainId: o.chain_id,
+            liquidityDepth:
+              liquidity > 10_000_000
+                ? "deep"
+                : liquidity > 1_000_000
+                ? "moderate"
+                : "shallow",
+            utilizationRate: Math.round(utilizationRate * 10000) / 100,
+            tvlStability: o.isTvlStable ?? null,
+            apyStability: o.isApyStable30Days ?? null,
+            tvlApyCombinedRisk: o.isApyTvlStable ?? null,
+            avgCombinedApy7d: o.averageCombinedApy7Days ?? null,
+            avgCombinedApy15d: o.averageCombinedApy15Days ?? null,
+            avgCombinedApy30d: o.averageCombinedApy30Days ?? null,
+            collateralSymbols: o.collateral_symbols || [],
+            tvlUsd: tvl,
+            strategyType: "async" as const,
+          };
+        });
+    } catch (error) {
+      throw new Error(
+        `Failed to get active advanced opportunities risk: ${(error as Error).message}`,
+      );
+    }
+  }
+
+  /**
+   * Advanced pool status, including the dashboard-style assessment.
+   */
+  async getAdvancedPoolStatus(
+    chainId?: number,
+    asset?: string,
+  ): Promise<any> {
+    const pools = await this.getActiveAdvancedOppsRisk(chainId, asset);
+    return this.withAssessment(pools);
+  }
+
+  /**
+   * Collateral review tiers from defi-api, keyed by upper-case ticker.
+   */
+  async getCollateralStatuses(): Promise<Record<string, CollateralTier>> {
+    const response = await this.httpClient.dataGet<any>(
+      DATA_ENDPOINTS.COLLATERAL_STATUS,
+    );
+    const rows = Array.isArray(response?.data) ? response.data : [];
+    const statuses: Record<string, CollateralTier> = {};
+    for (const row of rows) {
+      if (typeof row?.symbol !== "string" || typeof row?.status !== "string") {
+        continue;
+      }
+      statuses[row.symbol.toUpperCase()] = row.status as CollateralTier;
+    }
+    return statuses;
+  }
+
+  /**
+   * Fleet pool-risk rows (collateral drift and Hexens failures).
+   */
+  async getPoolRisk(options?: {
+    chainId?: number;
+    strategy?: "safe" | "degen";
+    driftOnly?: boolean;
+  }): Promise<any> {
+    return this.httpClient.dataGet(
+      DATA_ENDPOINTS.POOL_RISK(options),
+    );
+  }
+
+  /**
+   * Strategy Sharpe snapshots. Does not refresh them.
+   */
+  async getStrategyRiskMetrics(
+    days = 30,
+    riskFreeRate = 0.05,
+  ): Promise<any> {
+    return this.httpClient.dataGet(
+      DATA_ENDPOINTS.RISK_METRICS_STRATEGIES(days, riskFreeRate),
+    );
+  }
+
+  /**
+   * Volatility, max drawdown, and Sharpe for one pool, without time series.
+   * The upstream GETs read a JSON body; this sends that body.
+   */
+  async getPoolRiskMetrics(params: {
+    chainId: number;
+    protocolName: string;
+    poolName: string;
+  }): Promise<{
+    volatility: unknown;
+    maxDrawdown: unknown;
+    sharpeRatio: unknown;
+  }> {
+    const body = {
+      chainId: params.chainId,
+      protocolName: params.protocolName,
+      poolName: params.poolName,
+    };
+    const [volatility, maxDrawdown, sharpeRatio] = await Promise.all([
+      this.httpClient.dataGet(DATA_ENDPOINTS.RISK_METRICS_VOLATILITY, { data: body }),
+      this.httpClient.dataGet(DATA_ENDPOINTS.RISK_METRICS_MAX_DRAWDOWN, { data: body }),
+      this.httpClient.dataGet(DATA_ENDPOINTS.RISK_METRICS_SHARPE, { data: body }),
+    ]);
+    return {
+      volatility: stripRiskMetricSeries(volatility),
+      maxDrawdown: stripRiskMetricSeries(maxDrawdown),
+      sharpeRatio: stripRiskMetricSeries(sharpeRatio),
+    };
+  }
+
+  /**
+   * Recent depeg and liquidity events. `degraded` is true when the buffer is down.
+   */
+  async getRecentRiskEvents(options?: {
+    since?: string;
+    type?: string;
+  }): Promise<any> {
+    return this.httpClient.dataGet(DATA_ENDPOINTS.RISK_EVENTS(options));
   }
 
   // ============================================================================

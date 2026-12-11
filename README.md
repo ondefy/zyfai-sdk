@@ -1269,6 +1269,10 @@ asyncOpps.data.forEach((o) => {
 });
 ```
 
+#### Pool risk reads
+
+`getConservativePoolStatus`, `getAggressivePoolStatus`, and `getAdvancedPoolStatus` add a dashboard-style assessment (`Excellent`, `Good`, `Fair`, `Review`) on top of health and risk. `getPoolRisk` is the fleet drift view. `getPoolRiskMetrics` returns volatility, max drawdown, and Sharpe for one pool without the underlying series. `getRecentRiskEvents` polls the short depeg and liquidity buffer.
+
 #### Strategies
 
 Every method that takes a `strategy` accepts one of three values. Each tier is a
