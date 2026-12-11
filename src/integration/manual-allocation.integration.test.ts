@@ -28,12 +28,7 @@ describeIntegrationSuite(
   },
   () => {
     it("deposits real USDC, then moves it between two vaults with manual allocation", async () => {
-      const catalog = new ZyfaiSDK({
-        ...integrationSdkConfig(),
-        dataApiUrl:
-          process.env.ZYFAI_DATA_API_URL?.trim() ||
-          "https://staging-defiapi.zyf.ai",
-      });
+      const catalog = new ZyfaiSDK(integrationSdkConfig());
       const [firstPool, secondPool] = await integrationManualUsdcTargets(
         catalog,
         CHAIN_ID,
