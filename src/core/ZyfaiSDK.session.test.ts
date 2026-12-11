@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { getAddress } from "viem";
+import { privateKeyToAccount } from "viem/accounts";
 import { ENDPOINTS } from "../config/endpoints";
 
 const CONNECTED_PRIVATE_KEY =
@@ -82,6 +83,31 @@ describe("ZyfaiSDK user session", () => {
         ENDPOINTS.USER_ASSET_TYPE_SETTINGS,
       );
     });
+  });
+
+  it("signs SIWE with the local private key", async () => {
+    mockHttpClient.post.mockImplementation(async (endpoint: string) => {
+      if (endpoint === ENDPOINTS.AUTH_CHALLENGE) {
+        return { nonce: "nonce1234" };
+      }
+      if (endpoint === ENDPOINTS.AUTH_LOGIN) {
+        return { accessToken: "jwt", userId: "user-1" };
+      }
+      throw new Error(`unexpected POST ${endpoint}`);
+    });
+
+    const sdk = new ZyfaiSDK("test-api-key");
+    const address = await sdk.connectAccount(CONNECTED_PRIVATE_KEY, 8453);
+
+    expect(address).toBe(privateKeyToAccount(CONNECTED_PRIVATE_KEY).address);
+    expect(mockHttpClient.post).toHaveBeenCalledWith(
+      ENDPOINTS.AUTH_LOGIN,
+      expect.objectContaining({
+        signature: expect.stringMatching(/^0x[0-9a-fA-F]+$/),
+        message: expect.objectContaining({ address, chainId: 8453 }),
+      }),
+      expect.anything(),
+    );
   });
 
   describe("buildDepositTransfer", () => {

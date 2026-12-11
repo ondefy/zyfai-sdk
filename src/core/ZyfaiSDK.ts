@@ -611,10 +611,14 @@ export class ZyfaiSDK {
         issuedAt: issuedAt.toISOString(),
       };
 
-      const signature = await walletClient.signMessage({
-        account: userAddress,
-        message: messageString,
-      });
+      // An address override makes viem call personal_sign on the RPC. Public
+      // Base RPC rejects that method. A private-key signer can sign locally.
+      const signature = this.signer
+        ? await this.signer.signMessage({ message: messageString })
+        : await walletClient.signMessage({
+            account: userAddress,
+            message: messageString,
+          });
 
       // Step 5: Login with message object (not string) and signature
       const loginResponse = await this.httpClient.post<LoginResponse>(

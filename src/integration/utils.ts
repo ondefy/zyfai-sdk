@@ -16,7 +16,13 @@ import {
   getExecutionApiBaseUrl,
 } from "../config/endpoints";
 import type { SupportedChainId } from "../config/chains";
-import type { HistoryEntry, SDKConfig } from "../types";
+import type {
+  HistoryEntry,
+  Portfolio,
+  PositionSlot,
+  SDKConfig,
+} from "../types";
+import { pollUntil } from "../utils/poll";
 
 const PRIVATE_KEY_RE = /^0x[a-fA-F0-9]{64}$/;
 
@@ -175,7 +181,7 @@ export type FreshFundedUser = {
   privateKey: Hex;
   address: Address;
   apiKey: string;
-  funding: { usdcTxHash: Hex; ethTxHash: Hex };
+  funding: { usdcTxHash: Hex; ethTxHash?: Hex };
 };
 
 export async function createIntegrationSdkApiKey(
@@ -249,23 +255,45 @@ export async function setupFreshFundedUser(options: {
     transport: http(),
   });
 
-  const ethTxHash = await walletClient.sendTransaction({
-    to: address,
-    value: options.fundingEthAmount,
-  });
-  const ethReceipt = await publicClient.waitForTransactionReceipt({
-    hash: ethTxHash,
-  });
-  if (ethReceipt.status !== "success") {
-    throw new Error("Fresh user ETH funding transaction failed");
+  let ethTxHash: Hex | undefined;
+  if (options.fundingEthAmount > 0n) {
+    ethTxHash = await walletClient.sendTransaction({
+      to: address,
+      value: options.fundingEthAmount,
+    });
+    const ethReceipt = await publicClient.waitForTransactionReceipt({
+      hash: ethTxHash,
+    });
+    if (ethReceipt.status !== "success") {
+      throw new Error("Fresh user ETH funding transaction failed");
+    }
   }
 
-  const usdcTxHash = await walletClient.writeContract({
-    address: options.token,
-    abi: ERC20_ABI,
-    functionName: "transfer",
-    args: [address, options.depositAmount],
+  const fundingNonce = await publicClient.getTransactionCount({
+    address: master.address,
+    blockTag: "pending",
   });
+  let usdcTxHash: Hex;
+  try {
+    usdcTxHash = await walletClient.writeContract({
+      address: options.token,
+      abi: ERC20_ABI,
+      functionName: "transfer",
+      args: [address, options.depositAmount],
+      nonce: fundingNonce,
+    });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    const nextNonce = message.match(/next nonce (\d+)/);
+    if (!nextNonce) throw error;
+    usdcTxHash = await walletClient.writeContract({
+      address: options.token,
+      abi: ERC20_ABI,
+      functionName: "transfer",
+      args: [address, options.depositAmount],
+      nonce: Number(nextNonce[1]),
+    });
+  }
   const usdcReceipt = await publicClient.waitForTransactionReceipt({
     hash: usdcTxHash,
     confirmations: 3,
@@ -290,7 +318,10 @@ export async function setupFreshFundedUser(options: {
     privateKey,
     address,
     apiKey,
-    funding: { ethTxHash, usdcTxHash },
+    funding: {
+      usdcTxHash,
+      ...(ethTxHash ? { ethTxHash } : {}),
+    },
   };
 }
 
@@ -733,4 +764,139 @@ export async function createNestedSafeDepositProvider(chain: Chain): Promise<{
   };
 }
 
-export { pollUntil } from "../utils/poll";
+export { pollUntil };
+
+export type IntegrationManualPoolTarget = {
+  chainId: SupportedChainId;
+  protocolId: string;
+  pool: string;
+  weightBps: 10_000;
+};
+
+type ManualPoolCatalogSdk = {
+  getAvailableProtocols(
+    chainId: SupportedChainId,
+  ): Promise<{ protocols: { id: string; name: string }[] }>;
+  getConservativeOpportunities(
+    chainId?: number,
+    asset?: string,
+  ): Promise<{
+    data: { protocolName: string; poolName: string; status?: string; tvl?: number }[];
+  }>;
+  getPositions(
+    userAddress: string,
+    chainId?: SupportedChainId,
+  ): Promise<{ portfolio?: Portfolio }>;
+};
+
+/**
+ * Two live conservative USDC vaults on one chain. New accounts default to the
+ * safe strategy, which is the universe `setManualAllocation` accepts.
+ */
+export async function integrationManualUsdcTargets(
+  sdk: ManualPoolCatalogSdk,
+  chainId: SupportedChainId,
+): Promise<[IntegrationManualPoolTarget, IntegrationManualPoolTarget]> {
+  const [protocols, opportunities] = await Promise.all([
+    sdk.getAvailableProtocols(chainId),
+    sdk.getConservativeOpportunities(chainId, "USDC"),
+  ]);
+  const protocolIdByName = new Map(
+    protocols.protocols.map((protocol) => [
+      protocol.name.toLowerCase(),
+      protocol.id,
+    ]),
+  );
+  const ranked = [...opportunities.data].sort(
+    (left, right) => (right.tvl ?? 0) - (left.tvl ?? 0),
+  );
+  const targets: IntegrationManualPoolTarget[] = [];
+  const seen = new Set<string>();
+  for (const opportunity of ranked) {
+    if (!opportunity.protocolName || !opportunity.poolName) continue;
+    const status = opportunity.status?.toLowerCase().replace(/[\s_]/g, "");
+    if (status === "notlive") continue;
+    const protocolId = protocolIdByName.get(
+      opportunity.protocolName.toLowerCase(),
+    );
+    if (!protocolId) continue;
+    const key = `${protocolId}:${opportunity.poolName}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    targets.push({
+      chainId,
+      protocolId,
+      pool: opportunity.poolName,
+      weightBps: 10_000,
+    });
+    if (targets.length === 2) {
+      return [targets[0], targets[1]];
+    }
+  }
+  throw new Error(
+    `Need two live conservative USDC pools on chain ${chainId}; matched ${targets.length}`,
+  );
+}
+
+function integrationSlotAmount(slot: PositionSlot): bigint {
+  const raw = slot.underlyingAmount ?? slot.amount ?? "0";
+  try {
+    if (raw.startsWith("0x") || raw.startsWith("0X")) return BigInt(raw);
+    if (raw.includes(".")) {
+      const [whole, fraction = ""] = raw.split(".");
+      const decimals = slot.decimals ?? 6;
+      const padded = `${fraction}${"0".repeat(decimals)}`.slice(0, decimals);
+      return (
+        BigInt(whole || "0") * 10n ** BigInt(decimals) + BigInt(padded || "0")
+      );
+    }
+    return BigInt(raw);
+  } catch {
+    return 0n;
+  }
+}
+
+function integrationSlotOnChain(slot: PositionSlot, chainId: number): boolean {
+  if (!slot.chain) return true;
+  const value = slot.chain.toLowerCase();
+  if (chainId === 8453) return value === "8453" || value === "base";
+  if (chainId === 42161) return value === "42161" || value === "arbitrum";
+  if (chainId === 1) return value === "1" || value === "ethereum" || value === "mainnet";
+  return value === String(chainId);
+}
+
+/** True when this pool is the only positive USDC position on the chain. */
+export function integrationUsdcAllocatedToPool(
+  portfolio: Portfolio | undefined,
+  chainId: SupportedChainId,
+  pool: string,
+): boolean {
+  const held = (portfolio?.positions ?? []).filter((slot) => {
+    if (!integrationSlotOnChain(slot, chainId)) return false;
+    if (slot.token_symbol && slot.token_symbol.toUpperCase() !== "USDC") {
+      return false;
+    }
+    if (slot.assetType && slot.assetType.toLowerCase() !== "usdc") return false;
+    return integrationSlotAmount(slot) > 0n;
+  });
+  return held.length > 0 && held.every((slot) => slot.pool === pool);
+}
+
+export async function waitForIntegrationManualPool(
+  sdk: ManualPoolCatalogSdk,
+  userAddress: string,
+  chainId: SupportedChainId,
+  pool: string,
+): Promise<{ elapsedMs: number }> {
+  const result = await pollUntil(
+    () => sdk.getPositions(userAddress, chainId),
+    (response) =>
+      integrationUsdcAllocatedToPool(response.portfolio, chainId, pool),
+    {
+      intervalMs: 8_000,
+      timeoutMs: 300_000,
+      label: `USDC allocated to ${pool}`,
+    },
+  );
+  return { elapsedMs: result.elapsedMs };
+}
