@@ -47,3 +47,30 @@ describe("ZyfaiSDK.waitForDepositPosition", () => {
     expect(mockHttpClient.get).toHaveBeenCalledTimes(1);
   });
 });
+
+describe('gas-held lifecycle polling', () => {
+  function sdk() {
+    return ZyfaiSDK.forUser('test-api-key', { accessToken: 'jwt', eoa: SESSION_EOA });
+  }
+  it('returns a queued allocation as a non-error and can later resume', async () => {
+    const client = sdk();
+    const held = { id: 'd', status: 'waiting_for_gas', balanceCredited: true, positionOutcome: 'pending', statusUrl: '/d' } as const;
+    vi.spyOn(client, 'getDepositStatus').mockResolvedValueOnce(held).mockResolvedValueOnce({ ...held, status: 'positioned', positionOutcome: 'positioned' });
+    await expect(client.waitForDepositPosition('d', 1)).resolves.toEqual(held);
+    await expect(client.waitForDepositCredit('d', 1)).resolves.toMatchObject({ balanceCredited: true });
+  });
+  it('returns a gas-queued withdrawal from the short poll, then resumes to completion', async () => {
+    const client = sdk();
+    const held = { id: 'w', status: 'waiting_for_gas', chainId: 1, syncSettled: false, asyncLegs: [], failedAsyncIds: [], statusUrl: '/w' } as const;
+    vi.spyOn(client, 'getWithdrawStatus').mockResolvedValueOnce({ ...held, asyncLegs: [], failedAsyncIds: [] }).mockResolvedValueOnce({ ...held, status: 'completed', syncSettled: true, asyncLegs: [], failedAsyncIds: [] });
+    await expect(client.waitForWithdrawSettlement('w', 1)).resolves.toMatchObject({ status: 'waiting_for_gas' });
+    await expect(client.waitForWithdrawComplete('w', 1)).resolves.toMatchObject({ status: 'completed' });
+  });
+});
+
+it('strict completion waits through a gas hold without creating another request', async () => {
+  const sdk = ZyfaiSDK.forUser('test-api-key', { accessToken: 'jwt', eoa: SESSION_EOA });
+  const base = { id: 'w', chainId: 1, syncSettled: false, asyncLegs: [], failedAsyncIds: [], statusUrl: '/w' };
+  vi.spyOn(sdk, 'getWithdrawStatus').mockResolvedValueOnce({ ...base, status: 'waiting_for_gas' }).mockResolvedValueOnce({ ...base, status: 'completed', syncSettled: true });
+  await expect(sdk.waitForWithdrawComplete('w', 1, { intervalMs: 1, timeoutMs: 1000 })).resolves.toMatchObject({ status: 'completed' });
+});

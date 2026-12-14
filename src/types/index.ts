@@ -1023,7 +1023,9 @@ export interface SendDepositParams {
  * @remarks
  * `credited` with `balanceCredited: true` means funds are investable.
  */
+/** waiting_for_gas is queued for automatic execution at lower fees, not a failure. */
 export type DepositLifecycleStatus =
+  | "waiting_for_gas"
   | "handover_pending"
   | "credited"
   | "recovered_to_eoa"
@@ -1050,7 +1052,9 @@ export interface DepositLifecycleResponse {
   executionTxHash?: string | null;
 }
 
+/** waiting_for_gas remains open; keep polling the same lifecycle id. */
 export type WithdrawLifecycleStatus =
+  | "waiting_for_gas"
   | "accepted"
   | "redeeming"
   | "transferring"

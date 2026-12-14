@@ -19,3 +19,7 @@ describe("isWithdrawSettlementTerminal", () => {
     }
   });
 });
+
+it('hands a gas wait back to the caller without treating it as failure', () => {
+  expect(isWithdrawSettlementTerminal('waiting_for_gas')).toBe(true);
+});

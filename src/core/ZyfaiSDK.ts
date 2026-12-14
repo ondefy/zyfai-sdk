@@ -4611,7 +4611,9 @@ export class ZyfaiSDK {
   }
 
   /**
-   * Poll deposit status until funds are allocated to a protocol position, skipped, or failed.
+   * Poll deposit status until allocated, skipped, gas-queued, or failed.
+   * A `waiting_for_gas` result is nonterminal: keep the lifecycle id and resume
+   * polling later. Funds are credited to the Safe and allocation retries automatically.
    * Crosschain deposits resolve once the bridge tx is recorded (`crosschain: true`, `executionTxHash` set);
    * the destination-chain allocation is not tracked on this lifecycle.
    */
@@ -4635,6 +4637,8 @@ export class ZyfaiSDK {
 
     while (Date.now() - started < timeoutMs) {
       const status = await this.getDepositStatus(depositId);
+
+      if (status.status === "waiting_for_gas") return status;
 
       if (status.positionOutcome === "failed") {
         throw new Error(
@@ -4675,7 +4679,9 @@ export class ZyfaiSDK {
   }
 
   /**
-   * Short poll: completes when sync slice settles, async enters cooldown, or claim is already in flight (resume/retry).
+   * Short poll: returns when gas-queued, the sync slice settles, or async cooldown/claim begins.
+   * `waiting_for_gas` is an accepted request, not completion. Resume polling the
+   * same lifecycle id later; do not submit another withdrawal.
    */
   async waitForWithdrawSettlement(
     withdrawalId: string,
@@ -4714,7 +4720,9 @@ export class ZyfaiSDK {
   }
 
   /**
-   * Long poll through async cooldown and claim until lifecycle is completed.
+   * Long poll through gas waits, async cooldown and claim until completed.
+   * Gas waits remain pending. A local polling timeout does not cancel the request
+   * or prove failure; use getWithdrawStatus with the same id to resume tracking.
    */
   async waitForWithdrawComplete(
     withdrawalId: string,
