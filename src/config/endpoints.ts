@@ -259,6 +259,33 @@ export const DATA_ENDPOINTS = {
     params.push(`status=${status ?? "live"}`);
     return `/opportunities/degen-strategies?${params.join("&")}`;
   },
+  COLLATERAL_STATUS: "/collateral-status",
+  POOL_RISK: (options?: {
+    chainId?: number;
+    strategy?: string;
+    driftOnly?: boolean;
+  }) => {
+    const params: string[] = [];
+    if (options?.chainId !== undefined) params.push(`chain_id=${options.chainId}`);
+    if (options?.strategy) params.push(`strategy=${encodeURIComponent(options.strategy)}`);
+    if (options?.driftOnly) params.push("drift_only=true");
+    return params.length > 0
+      ? `/pool-risk/pools?${params.join("&")}`
+      : "/pool-risk/pools";
+  },
+  RISK_METRICS_VOLATILITY: "/risk-metrics/volatility",
+  RISK_METRICS_MAX_DRAWDOWN: "/risk-metrics/max-drawdown",
+  RISK_METRICS_SHARPE: "/risk-metrics/sharpe-ratio",
+  RISK_METRICS_STRATEGIES: (days: number, riskFreeRate: number) =>
+    `/risk-metrics/strategies?days=${days}&riskFreeRate=${riskFreeRate}`,
+  RISK_EVENTS: (options?: { since?: string; type?: string }) => {
+    const params: string[] = [];
+    if (options?.since) params.push(`since=${encodeURIComponent(options.since)}`);
+    if (options?.type) params.push(`type=${encodeURIComponent(options.type)}`);
+    return params.length > 0
+      ? `/risk-events?${params.join("&")}`
+      : "/risk-events";
+  },
   OPPORTUNITIES_ASYNC: (chainId?: number, asset?: string, status?: string) => {
     const params: string[] = [];
     if (chainId !== undefined) params.push(`chainId=${chainId}`);
