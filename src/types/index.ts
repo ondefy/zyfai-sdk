@@ -467,6 +467,8 @@ export interface AssetTypeSettings {
     minSplits?: number;
     chains?: number[];
     autoSelectProtocols?: boolean;
+    futureVaultChainIds?: number[] | null;
+    futureVaultsCrosschain?: boolean | null;
     protocols?: string[];
   };
 }
@@ -496,6 +498,8 @@ export interface AssetTypeSettingsRow {
   minSplits?: number | null;
   chains?: number[] | null;
   autoSelectProtocols?: boolean | null;
+  futureVaultChainIds?: number[] | null;
+  futureVaultsCrosschain?: boolean | null;
   opportunityRebalanceEnabled?: boolean;
   targets?: ManualAllocationTargetView[];
   unconfiguredChains?: number[];
@@ -1381,6 +1385,8 @@ export interface CustomizationConfig {
   chainId: number;
   /** When true, the engine picks pools automatically. */
   autoselect: boolean;
+  /** Pool names excluded while enable-future-vaults is on. */
+  omittedPools?: string[];
 }
 
 export interface CustomizeBatchRequest {
