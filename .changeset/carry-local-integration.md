@@ -2,4 +2,4 @@
 "@zyfai/sdk": patch
 ---
 
-Add an opt-in carry integration test and point local integration data API calls at port 3001 when the workspace dev stack runs defi-api separately from zyfai-api.
+Add an opt-in carry integration test for local discovery and owner position reads (run zyfai-defi-api on the default local data port when testing carry routes).
