@@ -616,8 +616,17 @@ export class ZyfaiSDK {
         issuedAt: issuedAt.toISOString(),
       };
 
+      // Local accounts (private key, viem WalletClient) must sign in-process.
+      // An address string is routed as personal_sign on the HTTP RPC, which
+      // public endpoints reject.
+      const signAccount = this.signer ?? walletClient.account;
+      if (!signAccount) {
+        throw new Error(
+          "Wallet account address is missing. Call connectAccount() after the wallet is connected.",
+        );
+      }
       const signature = await walletClient.signMessage({
-        account: userAddress,
+        account: signAccount,
         message: messageString,
       });
 
