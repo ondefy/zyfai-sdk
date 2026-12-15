@@ -1,5 +1,23 @@
 # @zyfai/sdk
 
+## 1.12.0
+
+### Minor Changes
+
+- [#134](https://github.com/ondefy/zyfai-sdk/pull/134) [`669ea34`](https://github.com/ondefy/zyfai-sdk/commit/669ea341908e3d197c9e5d2fc0e0755307d6b400) Thanks [@joepegler](https://github.com/joepegler)! - Expose waiting_for_gas as a nonterminal deposit and withdrawal lifecycle state. Short allocation and settlement polls return queued states without throwing; document automatic retries, strict completion polling and Safe cash in partner TVL.
+
+- [#133](https://github.com/ondefy/zyfai-sdk/pull/133) [`fa22232`](https://github.com/ondefy/zyfai-sdk/commit/fa22232feba8a8549ef6a88a0412ae4b9b1e1027) Thanks [@joepegler](https://github.com/joepegler)! - Add pool risk, collateral tiers, strategy and pool risk metrics, recent risk events, and an advanced pool status that includes the dashboard assessment.
+
+### Patch Changes
+
+- [#132](https://github.com/ondefy/zyfai-sdk/pull/132) [`d58784a`](https://github.com/ondefy/zyfai-sdk/commit/d58784a6514f3010e5d5ded4ea36e87843b00721) Thanks [@joepegler](https://github.com/joepegler)! - Sync agent-secrets `.cursorignore` (no runtime API change).
+
+- [#137](https://github.com/ondefy/zyfai-sdk/pull/137) [`4701c50`](https://github.com/ondefy/zyfai-sdk/commit/4701c50848c26560a4ade64d9ab17bf0effd0880) Thanks [@joepegler](https://github.com/joepegler)! - Add an opt-in carry integration test for local discovery and owner position reads (run zyfai-defi-api on the default local data port when testing carry routes).
+
+- [#129](https://github.com/ondefy/zyfai-sdk/pull/129) [`9cff9cc`](https://github.com/ondefy/zyfai-sdk/commit/9cff9cc8fbdfb1586510e97f803835be0104452a) Thanks [@PaulDeFi](https://github.com/PaulDeFi)! - Waive the Ethereum mainnet minimum portfolio balance for the nested Safe integration test treasury (parent `0x0347d2b77E401895A26DC1125721e4A63914912A`, child `0x3Cd0ECecF970862a746d6e3977635B878f3FBC33`).
+
+- [#136](https://github.com/ondefy/zyfai-sdk/pull/136) [`abfa2b5`](https://github.com/ondefy/zyfai-sdk/commit/abfa2b5bdb7b712897632d7fcaa3489c76e4211e) Thanks [@joepegler](https://github.com/joepegler)! - Sign SIWE with the connected local account when connectAccount is given a private key, so Node and integration tests do not call personal_sign on a public RPC.
+
 ## 1.11.1
 
 ### Patch Changes
