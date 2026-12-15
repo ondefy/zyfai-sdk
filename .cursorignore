@@ -1,1 +1,28 @@
 .env
+
+# --- zyfai-workspace agent-secrets ---
+# Docs: https://cursor.com/docs/context/ignore-files
+# Grok Bot: never paste secrets in chat; use Vault, 1Password, or secure secret cards at runtime.
+# .cursorignore does not block terminal or MCP reads — agents must not cat/grep these paths.
+
+# Environment files (use .env.example / env guides for variable names only)
+.env
+.env.*
+!.env.example
+!.env.*.example
+*.env.docker
+
+# Private registry and package auth
+.npmrc
+**/.npmrc
+
+# Keys and credential stores
+**/*.pem
+**/*.key
+**/id_rsa
+**/id_rsa.*
+**/id_ed25519
+**/id_ed25519.*
+**/credentials.json
+**/secrets.json
+# --- end zyfai-workspace agent-secrets ---
