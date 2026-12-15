@@ -1730,11 +1730,11 @@ Vitest loads `.env.test` automatically (`vitest.config.ts`).
 
 `ZYFAI_ENV` selects the API stack and which `*_ZYFAI_API_KEY` is passed to `integrationSdkConfig()`.
 
-| `ZYFAI_ENV` | Execution API |
-| --- | --- |
-| `local` (default) | `http://localhost:3000` |
-| `staging` | `https://staging-api.zyf.ai` |
-| `production` | `https://api.zyf.ai` |
+| `ZYFAI_ENV` | Execution API | Data API (integration helpers) |
+| --- | --- | --- |
+| `local` (default) | `http://localhost:3000` | `http://localhost:3001` (workspace `pnpm dev` defi-api) |
+| `staging` | `https://staging-api.zyf.ai` | `https://staging-defiapi.zyf.ai` |
+| `production` | `https://api.zyf.ai` | `https://defiapi.zyf.ai` |
 
 Helpers in `src/integration/utils.ts` wire URLs from `src/config/endpoints.ts` (`integrationSdkConfig()`, `integrationEnvironment()`, `readIntegrationApiKey()`, `pollUntil`, fresh-user setup, shared release-smoke amount logic). **Do not** add helper `function`s at the top of `*.integration.test.ts` — extend `utils.ts` instead so tests stay readable (`describe` / `it` only, plus feature-local constants).
 

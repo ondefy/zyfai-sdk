@@ -80,7 +80,9 @@ export function integrationApiUrls(): {
   const env = integrationEnvironment();
   return {
     executionApiUrl: getExecutionApiBaseUrl(env),
-    dataApiUrl: getDataApiBaseUrl(env),
+    // Workspace `pnpm dev` runs zyfai-defi-api on PORT=3001 while execution API uses 3000.
+    dataApiUrl:
+      env === "local" ? "http://localhost:3001" : getDataApiBaseUrl(env),
   };
 }
 
