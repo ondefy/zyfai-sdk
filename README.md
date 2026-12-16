@@ -1269,6 +1269,10 @@ asyncOpps.data.forEach((o) => {
 });
 ```
 
+#### Pool risk reads
+
+`getConservativePoolStatus`, `getAggressivePoolStatus`, and `getAdvancedPoolStatus` add a dashboard-style assessment (`Excellent`, `Good`, `Fair`, `Review`) on top of health and risk. `getPoolRisk` is the fleet drift view. `getPoolRiskMetrics` returns volatility, max drawdown, and Sharpe for one pool without the underlying series. `getRecentRiskEvents` polls the short depeg and liquidity buffer.
+
 #### Strategies
 
 Every method that takes a `strategy` accepts one of three values. Each tier is a
@@ -1881,3 +1885,11 @@ if (settings.position?.status === "open") {
 ````
 
 If registration fails after broadcast, retry with the same reference and hash; never repeat the transfer or call generic logDeposit. Do not cancel a reservation after broadcast. The backend may retain residual debt after redemption; an accepted request or custody credit is not settlement. Owner-authenticated endpoints are not delegated MCP endpoints. Follow the carry page for unfunded cancellation, recovery and LTV changes. Enable for partners only after staging tests and backend product availability are confirmed.
+
+### Gas-cap waiting states
+
+Deposits and withdrawals can report `status: "waiting_for_gas"`. This is a queued, nonterminal state. The backend retries automatically when gas is below the applicable cap; users do not need to transfer or request again. A credited deposit stays in the Safe, counts towards partner TVL and has `positionOutcome: "pending"` until allocation executes.
+
+`waitForDepositPosition` and `waitForWithdrawSettlement` return this state without throwing. Persist the lifecycle id and resume `getDepositStatus` or `getWithdrawStatus` later. `waitForWithdrawComplete` remains strict: it only resolves at completion. Its local timeout is not a transaction failure or cancellation.
+
+Partner `getSdkKeyTVL` includes supported token balances in allowed Safes before registration or allocation, with cash entries labelled `protocol: "Safe"`. Allocation does not add the historical deposit amount again. Protocol holdings keep their existing refresh cadence.
