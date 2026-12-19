@@ -1,4 +1,4 @@
-import type { BipCapabilities, BipSpecialist, BipThesisReview } from "../types/bip";
+import type { BipCapabilities, BipChatResult, BipSpecialist, BipThesisReview } from "../types/bip";
 /**
  * Zyfai SDK Main Class
  */
@@ -387,6 +387,10 @@ export class ZyfaiSDK {
       }
     };
     return {
+      chat: async (input) => {
+        requireSession();
+        return this.httpClient.post<BipChatResult>(ENDPOINTS.BIP_CHAT, input, { timeout: 70_000 });
+      },
       listAgents: async () => {
         requireSession();
         return this.httpClient.get<{ agents: BipSpecialist[] }>(ENDPOINTS.BIP_AGENTS);
@@ -401,6 +405,9 @@ export class ZyfaiSDK {
       },
     };
   }
+
+  /** Capability negotiation for adapters that may run with an older installed SDK. */
+  static readonly BIP_CHAT_API_VERSION = 1;
 
   /** Alias for MCP delegated grants (scoped agent JWT). */
   static forDelegatedGrant(

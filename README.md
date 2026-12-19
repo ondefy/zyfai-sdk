@@ -1895,6 +1895,25 @@ Deposits and withdrawals can report `status: "waiting_for_gas"`. This is a queue
 Partner `getSdkKeyTVL` includes supported token balances in allowed Safes before registration or allocation, with cash entries labelled `protocol: "Safe"`. Allocation does not add the historical deposit amount again. Protocol holdings keep their existing refresh cadence.
 
 
+### Bip chat (approved wallets)
+
+Use the authenticated Bip coordinator directly rather than running a separate
+agent implementation in your application. Chat and specialist reviews share
+the Zyfai backend, owner allowlist and request quotas.
+
+```typescript
+const reply = await sdk.bip.chat({
+  message: "Review my portfolio risk",
+  history: [{ role: "user", text: "Focus on stablecoins." }],
+});
+console.log(reply.text, reply.activity);
+```
+
+Bip chat is read-only for programmatic clients. It does not create signing
+intents, change strategy, or execute transactions. Use the existing authorised
+deposit or other write workflow separately. Never include a signing ticket
+or credential in conversation history.
+
 ### Bip specialist reviews (approved wallets)
 
 Use an existing authenticated SDK instance (SIWE or a delegated read-scoped JWT).

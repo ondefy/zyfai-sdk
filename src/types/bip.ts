@@ -63,8 +63,25 @@ export interface BipThesisReview {
   sources: BipReviewSource[];
 }
 
+export interface BipChatInput {
+  /** The current message (max 2,000 characters). */
+  message: string;
+  /** Up to ten prior messages; never include signing tickets, credentials or seed phrases. */
+  history?: { role: "user" | "assistant"; text: string }[];
+  clientCorrelationId?: string;
+}
+
+export interface BipChatResult {
+  turnId: string;
+  text: string;
+  activity: string[];
+  missingFields: string[];
+}
+
 /** Read-only requests to the Bip execution API. An approved signed-in EOA is required. */
 export interface BipCapabilities {
+  /** Talk to Bip using the same read-only crew as the web app. Never creates a signing intent. */
+  chat(input: BipChatInput): Promise<BipChatResult>;
   /** Discover the backend's available specialists. */
   listAgents(): Promise<{ agents: BipSpecialist[] }>;
   /** Review the thesis using the selected specialist. */
