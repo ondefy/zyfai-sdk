@@ -29,7 +29,7 @@
 /** Main SDK class — execution and analytics methods. */
 export { ZyfaiSDK } from "./core/ZyfaiSDK";
 export type {
-  BipCapabilities, BipConsultInput, BipReviewComment, BipReviewSource,
+  BipCapabilities, BipChatInput, BipChatResult, BipConsultInput, BipReviewComment, BipReviewSource,
   BipSpecialist, BipSpecialistId, BipSpecialistReview, BipThesis,
   BipThesisInput, BipThesisReview,
 } from "./types/bip";
