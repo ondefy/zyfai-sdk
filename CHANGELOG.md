@@ -1,5 +1,11 @@
 # @zyfai/sdk
 
+## 1.13.0
+
+### Minor Changes
+
+- [#139](https://github.com/ondefy/zyfai-sdk/pull/139) [`a4bf734`](https://github.com/ondefy/zyfai-sdk/commit/a4bf7349ff63e1183bec7d8e5d2614655c69bd13) Thanks [@joepegler](https://github.com/joepegler)! - Expose authenticated read-only Bip specialist discovery, consultation and full-crew thesis review through `sdk.bip`, with typed completed and unavailable review responses.
+
 ## 1.12.0
 
 ### Minor Changes
