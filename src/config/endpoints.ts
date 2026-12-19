@@ -82,6 +82,11 @@ export const DATA_API_VERSION = "/api/v2";
 
 // Execution API Endpoints (v1)
 export const ENDPOINTS = {
+  // Bip (approved authenticated owners)
+  BIP_AGENTS: "/bip/agents",
+  BIP_CONSULT: "/bip/consult",
+  BIP_REVIEW_THESIS: "/bip/review-thesis",
+
   // Auth
   AUTH_LOGIN: "/auth/login",
   AUTH_CHALLENGE: "/auth/challenge",
