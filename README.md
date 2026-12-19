@@ -1893,3 +1893,31 @@ Deposits and withdrawals can report `status: "waiting_for_gas"`. This is a queue
 `waitForDepositPosition` and `waitForWithdrawSettlement` return this state without throwing. Persist the lifecycle id and resume `getDepositStatus` or `getWithdrawStatus` later. `waitForWithdrawComplete` remains strict: it only resolves at completion. Its local timeout is not a transaction failure or cancellation.
 
 Partner `getSdkKeyTVL` includes supported token balances in allowed Safes before registration or allocation, with cash entries labelled `protocol: "Safe"`. Allocation does not add the historical deposit amount again. Protocol holdings keep their existing refresh cadence.
+
+
+### Bip specialist reviews (approved wallets)
+
+Use an existing authenticated SDK instance (SIWE or a delegated read-scoped JWT).
+These capability calls do not prepare, sign or execute transactions.
+
+```typescript
+const { agents } = await sdk.bip.listAgents();
+const review = await sdk.bip.consultSpecialist({
+  agent: "anchor",
+  proposal: "Review my current vault exposure",
+  horizon: "30 days",
+});
+const committee = await sdk.bip.reviewThesis({
+  proposal: "Review my current vault exposure",
+  horizon: "30 days",
+});
+```
+
+All reviews share the backend's allowlist and quotas. Handle unavailable reviews
+without assuming a score, and use the returned source IDs and gaps to interpret
+completed reviews. Confidence values are judgements, not calibrated probabilities.
+
+For the opt-in local integration suite, configure the test EOA in the API's
+existing Bip allowlist, start the API with its model credentials, then run
+`BIP_SPECIALISTS_INTEGRATION=1 npm run test:integration -- bip-specialists`.
+No transactions are broadcast.

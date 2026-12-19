@@ -28,6 +28,11 @@
 
 /** Main SDK class — execution and analytics methods. */
 export { ZyfaiSDK } from "./core/ZyfaiSDK";
+export type {
+  BipCapabilities, BipConsultInput, BipReviewComment, BipReviewSource,
+  BipSpecialist, BipSpecialistId, BipSpecialistReview, BipThesis,
+  BipThesisInput, BipThesisReview,
+} from "./types/bip";
 
 export { buildV1ChainSessions, serializeV1ChainSessions, parseV1ChainSessions, hashV1SessionEnable, type V1ChainSessions, type V1SessionEnableInput } from "./utils/session-verification";
 export { ENTRY_POINT_V07_ADDRESS, parseUserOperationJson, hashUserOperationV07, decodeUserOperationCalls, type VerifiableUserOperation, type DecodedUserOperationCall } from "./utils/userop-verification";

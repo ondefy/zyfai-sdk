@@ -1,3 +1,4 @@
+import type { BipCapabilities, BipSpecialist, BipThesisReview } from "../types/bip";
 /**
  * Zyfai SDK Main Class
  */
@@ -358,6 +359,47 @@ export class ZyfaiSDK {
     const sdk = new ZyfaiSDK(config);
     sdk.applyUserSession(session);
     return sdk;
+  }
+
+  /**
+   * Access Bip's read-only specialist capabilities.
+   *
+   * @remarks Uses the execution API and the currently authenticated owner's
+   * SIWE or delegated session. The backend enforces the Bip EOA allowlist,
+   * read scope and quotas. No wallet address, simulation or write access is
+   * accepted. Reviews can contain unavailable specialists.
+   * @returns The authenticated capability interface.
+   * @throws If a capability is called without a user session.
+   * @example
+   * ```typescript
+   * const result = await sdk.bip.consultSpecialist({
+   *   agent: "anchor",
+   *   proposal: "Review the current vault exposure",
+   *   horizon: "30 days",
+   * });
+   * ```
+   * @group Agent management
+   */
+  get bip(): BipCapabilities {
+    const requireSession = () => {
+      if (!this.httpClient.hasAuthToken()) {
+        throw new Error("Bip requires an authenticated user session");
+      }
+    };
+    return {
+      listAgents: async () => {
+        requireSession();
+        return this.httpClient.get<{ agents: BipSpecialist[] }>(ENDPOINTS.BIP_AGENTS);
+      },
+      consultSpecialist: async (input) => {
+        requireSession();
+        return this.httpClient.post<BipThesisReview>(ENDPOINTS.BIP_CONSULT, input, { timeout: 70_000 });
+      },
+      reviewThesis: async (input) => {
+        requireSession();
+        return this.httpClient.post<BipThesisReview>(ENDPOINTS.BIP_REVIEW_THESIS, input, { timeout: 70_000 });
+      },
+    };
   }
 
   /** Alias for MCP delegated grants (scoped agent JWT). */
