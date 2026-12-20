@@ -1,5 +1,15 @@
 # @zyfai/sdk
 
+## 1.14.0
+
+### Minor Changes
+
+- [#143](https://github.com/ondefy/zyfai-sdk/pull/143) [`228c286`](https://github.com/ondefy/zyfai-sdk/commit/228c286bb7978cb21ac11b464f8fa7f5453c5be2) Thanks [@joepegler](https://github.com/joepegler)! - Expose authenticated read-only Bip chat via `sdk.bip.chat`, sharing the backend crew with in-app Bip; include a capability version for independent MCP adapters. Existing specialist and transaction methods are unchanged.
+
+### Patch Changes
+
+- [#131](https://github.com/ondefy/zyfai-sdk/pull/131) [`f9bcdf5`](https://github.com/ondefy/zyfai-sdk/commit/f9bcdf5dbc8bd01c2195e879d4548ef7ae36fbf4) Thanks [@joepegler](https://github.com/joepegler)! - Sign SIWE with the connected private key instead of asking the public RPC for personal_sign, and cover a real USDC manual allocation move.
+
 ## 1.13.0
 
 ### Minor Changes
